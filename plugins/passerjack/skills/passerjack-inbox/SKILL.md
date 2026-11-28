@@ -90,6 +90,26 @@ answer comes back as a `fromOwner: true` message, and it wakes this session. A
 (for example "Done: the release notes are on the board"). A new message closes
 your earlier open question.
 
+To tell the user something that must reach their phone now (for example a
+release that failed while they are away), add `push: true` and no `question`.
+It asks for nothing and opens no wait. Keep it for news that cannot wait:
+one push a session in 5 minutes and 20 pushes an hour for the account. A
+question can still push after it: 10 of the 30 pushes an hour are kept for
+questions. A push over a limit still shows on the Agents page, and the answer
+says `pushed: false`. Do not send the message again for that. An older
+PasserJack server does not know `push`, `itemId` or `partName`: when you sent
+`itemId` and the answer's `entry` has no `item`, send news that cannot wait
+again as `question: true`.
+
+When the message is about a card on the user's board, add the card's `itemId`
+(the id that `create_item`, `list_items` or `get_item` gave you), and
+`partName` to open one part of it (never `body`). The message shows an "Open
+the card" link. The push and the notification of a message that is not a
+question open that card; a question's open your conversation, where the user
+answers it, with the card one press away. A card that
+is not on the board, or is in the Vault, is Not found. An http(s) link in your
+`text` shows on the page as a link.
+
 This plugin also tells the Agents page when your turn ends and nothing happens
 for a minute (with the turn's last message, unless the user set
 `PASSERJACK_SHARE_LAST_MESSAGE=0`), and when a permission prompt waits for a
@@ -101,7 +121,9 @@ minute. You do not need to do anything for that.
   `check_messages`, `ack_message`, `message_user`, `set_status` and
   `list_sessions`, from the user's own `passerjack` MCP server, for THIS
   session's `sessionId` only. So you can always read and answer an owner
-  message. Every other PasserJack tool asks as usual.
+  message. That includes `message_user` with `push: true`, so push the
+  user's phone only as the section above says. Every other PasserJack tool
+  asks as usual.
 - The user can answer any other permission prompt from the Agents page
   (Allow, Allow for this session, or Deny), or at the terminal. The first
   answer wins. You do nothing for it, and you do not ask the user to answer

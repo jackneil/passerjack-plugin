@@ -206,6 +206,16 @@ When Claude needs a decision and you are away, it asks with `message_user`
 and `question: true`. The page shows the question in amber, and your phone
 gets a push.
 
+When Claude has news that cannot wait, it can send `message_user` with
+`push: true`. Your phone gets a push, and the message asks for nothing. Each
+session sends these pushes at most one time in 5 minutes, and your account
+gets at most 20 pushes in an hour. A question can still push after one: 10 of
+the 30 pushes an hour are kept for questions. A message after a limit still shows on the
+page, with no push. When the message is about a card on your board, it shows
+an "Open the card" link, and its push opens that card (on one part of the
+card, when Claude names the part). An http(s) link in the message text opens
+in a new tab.
+
 An owner message rings as `[passerjack] message 1a2b3c4d for this session
 <full session id> from "you, on the Agents page"`. Claude reads it with that
 full id and does not call `list_sessions` first.
@@ -246,7 +256,8 @@ The plugin answers these prompts itself, with no question to you:
 `check_messages`, `ack_message`, `message_user`, `set_status` and
 `list_sessions`, from the PasserJack MCP server named `passerjack` that you
 added yourself (`claude mcp add`), for this session only. So an owner message
-never waits on a prompt. Every other PasserJack tool asks as usual. A server
+never waits on a prompt. This includes a `message_user` with `push: true`, so
+a session can push your phone with no prompt, inside the limits above. Every other PasserJack tool asks as usual. A server
 under another name, or one that a repository's `.mcp.json` adds, is not
 matched.
 
