@@ -26,6 +26,12 @@ not edit a shell profile, copy a key or restart Claude Code.
 The watcher runs as a plugin monitor, which Claude Code starts in the
 background for every interactive session. It does not run under `claude -p`.
 
+From 0.5.0 the watcher holds ONE connection for items and messages when the
+server offers it, and the old two connections when the server does not. It
+keeps its place in a small file in the `sessions` folder beside the sign-in, so a
+restart of Claude Code gets what it missed. You do not need to do anything:
+it picks the right one by itself.
+
 It needs Node 18 or newer on your PATH.
 
 If you added the plugin from `jackneil/passerjack` before 2026-11-24, remove
@@ -118,6 +124,7 @@ All settings are optional. The watcher reads them from the environment.
 | `PASSERJACK_API_KEY` | unset | An API key from Settings > Agents on passerjack.com. When it is set, the watcher uses it and not the saved sign-in. A change to it needs a restart of Claude Code. Most people do not need it: use `/passerjack:connect`. When the key and the saved sign-in are of different accounts, the watcher does nothing and prints one line (see "A key and a sign-in of two accounts"). A key alone cannot answer a permission prompt from the Agents page (see "Answer a permission prompt from PasserJack"). |
 | `PASSERJACK_WATCH_TAG` | `claude` | Items you tag with this wake the session. Set it to an empty value to turn items off. |
 | `PASSERJACK_WATCH_NAME` | unset | Adds a mailbox: messages sent to this name (`desk`, `laptop`) wake the session too, and the session is listed under this name. Without it the session still hears messages sent by hints, and Claude can give the session a name while it runs (see "Give the session a name"). When it is set, the watcher puts this name back each time it reconnects. |
+| `PASSERJACK_HELPER` | on (macOS and Linux) | The sessions on this computer that use one sign-in share one connection to PasserJack (see "Several sessions on one computer"). Exactly `0` makes each session on this computer hold its own connection. On Windows, each session always holds its own connection. |
 | `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send a finished turn's last message to your Agents page after a minute of silence. Exactly `0` turns that off on this computer: the page still shows that the session waits for you, with no text (see "The Agents page"). |
 | `PASSERJACK_ORIGIN` | `https://passerjack.com` | Only for a local development server: `https://passerjack.com` or a localhost address, nothing else, so a project's settings cannot point your key somewhere else. The saved sign-in is used only for the origin it was made on. |
 
@@ -174,6 +181,27 @@ for the one after.
 A watcher with no `PASSERJACK_WATCH_NAME` still registers its session and rings
 for hinted messages delivered to it. Setting a name adds a mailbox on top: the
 session then also rings for messages sent to that name.
+
+To send to one session, the skill (0.5.2 and later) has Claude send with
+`toSession`: the id of that session, which Claude finds with `list_sessions`
+by the session's host, repository, folder and status. Only that session gets
+the message, and its line says `for "@reply"`. The skill tells Claude to
+prefer this whenever it knows which session it means, and to use hints only
+when it does not know. A send whose hints fit no session reaches every live
+session, and its answer says `broadcast: true` with a note that names
+`toSession`.
+
+To post a new round of a document on a card, the skill (0.5.3 and later) has
+Claude write the same part name again with `put_part`, and pass
+`opensFirst: true` only when it adds a second document that the user must see
+first. Claude reads `opensOn` in each answer: the part that the card and its
+links open on.
+
+To answer one session, the skill (0.5.1 and later) has Claude reply with
+`inReplyTo` and no name, no hints and no `toSession`. The answer then goes
+only to the session that sent the message, also a session with no name, and
+its line says `for "@reply"`. A reply whose hints fit no session also goes
+only to that session.
 
 ## Give the session a name
 
@@ -372,6 +400,42 @@ Code again in the same conversation (a resume), the watcher comes back to the
 same session, so a message that you sent meanwhile still reaches it. If
 registering fails for any reason, the watcher prints nothing about it and
 keeps watching.
+
+## Several sessions on one computer
+
+On macOS and Linux, all the Claude Code sessions on one computer that use the
+same sign-in share ONE connection to PasserJack. The first session holds the
+connection. The other sessions get their lines through it, over a private
+socket in the PasserJack folder. Each session gets only its own lines, as
+before.
+
+On Windows, each session holds its own connection, as in plugin 0.5.2.
+
+When the session that holds the connection closes, another session takes the
+connection within a few seconds. A line that arrives in that time is not lost,
+and no line comes two times.
+
+A session that stops (for example, you pause it with Ctrl-Z) does not stop
+the lines of the other sessions. When the session that holds the connection
+stops, each other session holds its own connection within about ten seconds.
+When any other session stops, the others get their lines within a few
+seconds, and the stopped session gets its lines when it continues.
+
+A session that holds its own connection tries the shared connection again
+about one time each minute. When the stopped session continues or ends, the
+sessions share one connection again within about 80 seconds. A line that
+arrives in that time is not lost, and no line comes two times.
+
+Sessions of two sign-ins (two accounts, or two keys) never share a connection.
+A session of another plugin version does not join: it holds its own
+connection. If the shared connection cannot start, each session holds its own
+connection.
+
+The plugin keeps a random key in `helper.json` beside the session files
+(`~/.config/passerjack/sessions`). Only the sessions of your own user account
+can read it, and it is not a sign-in. Do not copy it to another computer.
+
+To make each session hold its own connection, set `PASSERJACK_HELPER` to `0`.
 
 ## Cost
 

@@ -85,16 +85,31 @@ import { trace as traceTo, TRACE_SWITCHES } from "../bin/trace.mjs";
 import {
   ACCOUNTS_DIFFER_LINE,
   BurstWindow,
+  LISTEN_OPEN_PATH,
+  LISTEN_PROBE_MS,
   SseParser,
+  allPassedLine,
   backoffMs,
   burstLineFor,
+  byeAction,
   feedUrl,
+  laneStoppedLine,
   lineForFrame,
+  listenBadRequestKind,
+  listenBackoffMs,
+  listenCatchupLine,
+  listenCursorOrNull,
+  listenMessageLine,
+  listenUrlAllowed,
   resolveOrigin,
   resumeHeader,
+  retryAfterMs,
   sessionBody,
   sessionIdFrom,
+  uuidOrNull,
   IDLE_TIMEOUT_MS,
+  LISTEN_HEALTHY_MS,
+  LISTEN_PLAN_WAIT_MS,
   MAX_RETRY_HINT_MS,
 } from "../bin/watch-core.mjs";
 import {
@@ -1314,6 +1329,127 @@ function exitWithParent() {
   timer.unref();
 }
 
+/**
+ * ONE RUN OF THE LISTEN CONTRACT for the watch's session (plugin 0.5.0,
+ * #829i milestone 4): the one-step `open` (`GET /api/agent/listen?holder=
+ * &format=sse&session=<id>`, with the cursor the last run left), whose 307
+ * names the stream door with a connect code that works once, then that
+ * stream, until it ends. The code is the stream's only credential: the
+ * bearer goes to `open` alone, never to the redirect's URL (`redirect:
+ * "manual"`, and the location must be on the origin). Each run is a full
+ * `open`, as the contract has it for this form. Answers `absent` (404: the
+ * server does not serve the contract; the old feed is used), `session` (a 400
+ * about the session: it is gone), `unauthorized` (401), `stop` (`bye
+ * replaced`, or a refusal that asking again cannot fix: a 400 that says the
+ * watch is malformed, 403, 426) or `again` with the wait before the next run
+ * (a 402 waits `LISTEN_PLAN_WAIT_MS`, rule 9). `out.say` prints a refusal's
+ * line where a line is not a ring (Grok Build); the opencode plugin reads
+ * every line as a ring, so it gets none, as for `ACCOUNTS_DIFFER_LINE`.
+ */
+export async function listenRun(origin, token, sessionId, state, out) {
+  const id = uuidOrNull(sessionId);
+  if (!id) return { kind: "session" };
+  const query = new URLSearchParams({ holder: id, format: "sse", session: id });
+  if (state.cursor) query.set("cursor", state.cursor);
+  let opened;
+  try {
+    opened = await fetch(new URL(`${LISTEN_OPEN_PATH}?${query}`, origin), {
+      headers: headers(token),
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    return { kind: "again", ms: listenBackoffMs(state.failures++) };
+  }
+  // A refusal is a short JSON body (`{ error, code }`); a 307 has none.
+  const text = opened.status === 307 ? "" : await opened.text().catch(() => "");
+  if (opened.status === 307) await opened.body?.cancel().catch(() => {});
+  if (opened.status === 404) return { kind: "absent" };
+  if (opened.status === 400) {
+    if (listenBadRequestKind(text) === "session") return { kind: "session" };
+    out.say(laneStoppedLine(400, text));
+    return { kind: "stop" };
+  }
+  if (opened.status === 401) return { kind: "unauthorized" };
+  if (opened.status === 402) {
+    if (!state.planSaid) out.say(laneStoppedLine(402, text));
+    state.planSaid = true;
+    return { kind: "again", ms: LISTEN_PLAN_WAIT_MS };
+  }
+  if (opened.status === 403 || opened.status === 426) {
+    out.say(laneStoppedLine(opened.status, text));
+    return { kind: "stop" };
+  }
+  if (opened.status === 429 || opened.status === 503) return { kind: "again", ms: retryAfterMs(opened.headers.get("retry-after"), 15) };
+  const location = opened.headers.get("location");
+  if (opened.status !== 307 || !location || !listenUrlAllowed(new URL(location, origin).toString(), origin)) {
+    return { kind: "again", ms: listenBackoffMs(state.failures++) };
+  }
+  const controller = new AbortController();
+  let idle = setTimeout(() => controller.abort(), IDLE_TIMEOUT_MS);
+  let helloAt = null;
+  let bye = null;
+  try {
+    const res = await fetch(new URL(location, origin), {
+      headers: { accept: "text/event-stream", "user-agent": `passerjack-agent-bridge/${BRIDGE_VERSION}` },
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      return { kind: "absent" };
+    }
+    if (res.status === 429 || res.status === 503) {
+      await res.body?.cancel().catch(() => {});
+      return { kind: "again", ms: retryAfterMs(res.headers.get("retry-after"), 5) };
+    }
+    if (!res.ok || !res.body || !(res.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+      await res.body?.cancel().catch(() => {});
+      return { kind: "again", ms: listenBackoffMs(state.failures++) };
+    }
+    const parser = new SseParser(state.cursor ?? "");
+    const decoder = new TextDecoder();
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      clearTimeout(idle);
+      idle = setTimeout(() => controller.abort(), IDLE_TIMEOUT_MS);
+      for (const record of parser.push(decoder.decode(value, { stream: true }))) {
+        if (record.type !== "event") continue;
+        let data;
+        try {
+          data = JSON.parse(record.data);
+        } catch {
+          continue;
+        }
+        if (!data || typeof data !== "object") continue;
+        if (record.event === "hello") helloAt = Date.now();
+        else if (record.event === "message") out.burst.ring(listenMessageLine(data, { sessionId: id }));
+        else if (record.event === "message.passed") out.burst.ring(allPassedLine(data));
+        else if (record.event === "resync") {
+          const line = listenCatchupLine({ resync: true });
+          if (line) out.print(line);
+        } else if (record.event === "bye") {
+          bye = { reason: String(data.reason ?? ""), retryAfterMs: Math.max(0, Math.min(Number(data.retryAfterMs) || 0, 60_000)) };
+        }
+      }
+      const cursor = listenCursorOrNull(parser.lastEventId);
+      if (cursor) state.cursor = cursor;
+    }
+  } catch {
+    // A network error or the idle watchdog: rule 6 below.
+  } finally {
+    clearTimeout(idle);
+  }
+  if (helloAt !== null && Date.now() - helloAt >= LISTEN_HEALTHY_MS) state.failures = 0;
+  const action = bye ? byeAction(bye.reason) : "failed";
+  if (action === "stop") return { kind: "stop" };
+  if (action === "retry" || action === "reopen") return { kind: "again", ms: bye.retryAfterMs };
+  if (action === "plan") return { kind: "again", ms: LISTEN_PLAN_WAIT_MS };
+  return { kind: "again", ms: listenBackoffMs(state.failures++) };
+}
+
 async function runWatch(harnessId, args, env) {
   const print = (line) => process.stdout.write(`${line}\n`);
   if (!harnessFor(harnessId)) return;
@@ -1325,6 +1461,10 @@ async function runWatch(harnessId, args, env) {
   const burst = new BurstWindow(print, (n) => burstLineFor(lane, n), (fn, ms) => setTimeout(fn, ms).unref());
   let lastEventId = "";
   let attempt = 0;
+  // THE LISTEN CONTRACT FIRST (0.5.0); the old feed while the server
+  // answers 404, asked again every `LISTEN_PROBE_MS`.
+  const listen = { legacyUntil: 0, cursor: null, failures: 0, planSaid: false };
+  const say = harnessFor(harnessId).aliasByAncestor ? print : () => {};
   for (;;) {
     // D8: two credentials of different accounts stop the watch with one line
     // (a Grok Build monitor shows its lines to the agent; the opencode
@@ -1355,6 +1495,33 @@ async function runWatch(harnessId, args, env) {
     if (!token) {
       await sleep(backoffMs(attempt++));
       continue;
+    }
+    if (Date.now() >= listen.legacyUntil) {
+      const ran = await listenRun(origin.origin, token, sessionId, listen, { print, burst, say });
+      if (ran.kind === "stop") return;
+      if (ran.kind === "absent") {
+        listen.legacyUntil = Date.now() + LISTEN_PROBE_MS;
+      } else if (ran.kind === "session") {
+        // The session is gone: the hooks' next event, or this worker, registers again.
+        const ask = await changeState(file, harnessId, (s) => {
+          if (s.sessionId === sessionId) {
+            s.sessionId = null;
+            s.registerAt = 0;
+          }
+          return claimRegistration(s);
+        }).catch(() => false);
+        if (ask) spawnWorker("register", harnessId, file);
+        await sleep(backoffMs(attempt++));
+        continue;
+      } else if (ran.kind === "unauthorized") {
+        spawnWorker("refresh", harnessId, file);
+        await sleep(backoffMs(attempt++));
+        continue;
+      } else {
+        attempt = 0;
+        await sleep(ran.ms);
+        continue;
+      }
     }
     const controller = new AbortController();
     let idle = setTimeout(() => controller.abort(), IDLE_TIMEOUT_MS);

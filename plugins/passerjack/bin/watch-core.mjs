@@ -321,8 +321,12 @@ export function registeredLine({ host, cwd, repo, id }) {
 /**
  * A server-sent events parser, per the HTML spec's interpretation rules, fed
  * text as it arrives. `push` answers what the text completed, in order:
- * `{ type: "event", event, data }` for a dispatched frame and
- * `{ type: "retry", ms }` for a reconnect hint.
+ * `{ type: "event", event, data, id }` for a dispatched frame and
+ * `{ type: "retry", ms }` for a reconnect hint. An event's `id` is the `id:`
+ * field of its OWN block, or null when the block had none: the listen
+ * contract sends a row for two subscriptions as two frames and only the last
+ * carries the cursor, so the per-machine helper reads which frames belong to
+ * one row (`RowFrames` in `helper.mjs`).
  *
  * `lastEventId` follows the spec exactly, including the case the server's
  * goodbye relies on: a block holding only `id: <seq>` moves the cursor at the
@@ -333,6 +337,7 @@ export class SseParser {
     this.lastEventId = lastEventId;
     this.buffer = "";
     this.idBuffer = lastEventId;
+    this.blockId = null;
     this.data = "";
     this.eventType = "";
   }
@@ -361,10 +366,11 @@ export class SseParser {
     if (line === "") {
       this.lastEventId = this.idBuffer;
       if (this.data !== "") {
-        out.push({ type: "event", event: this.eventType || "message", data: this.data.slice(0, -1) });
+        out.push({ type: "event", event: this.eventType || "message", data: this.data.slice(0, -1), id: this.blockId });
       }
       this.data = "";
       this.eventType = "";
+      this.blockId = null;
       return;
     }
     if (line.startsWith(":")) return;
@@ -374,7 +380,10 @@ export class SseParser {
     if (value.startsWith(" ")) value = value.slice(1);
     if (field === "data") this.data += `${value}\n`;
     else if (field === "event") this.eventType = value;
-    else if (field === "id" && !value.includes("\0")) this.idBuffer = value;
+    else if (field === "id" && !value.includes("\0")) {
+      this.idBuffer = value;
+      this.blockId = value;
+    }
     else if (field === "retry" && /^\d+$/.test(value)) out.push({ type: "retry", ms: Number(value) });
   }
 }
@@ -716,4 +725,298 @@ export function laneStoppedLine(status, body) {
     // Not JSON: the status alone says it.
   }
   return `${LINE_PREFIX} watch stopped: the server refused it (${status}${reason ? `, ${reason}` : ""})`;
+}
+
+/*
+ * THE LISTEN CONTRACT (plugin 0.5.0, #829i milestone 4; the server half is
+ * `.claude/rules/listen-contract.md`). ONE stream for both lanes: `open`
+ * (`POST /api/agent/listen`) registers the session and answers a ticket and a
+ * stream URL, and the stream carries ids and closed words only. The watcher
+ * opens it when the server serves it, and it uses the two old feeds
+ * (`feedUrl`) when `open` answers 404: the server keeps the contract dark
+ * until `AGENT_LISTEN_ENABLED` is exactly `1`, so 0.5.0 works before and
+ * after that switch. Everything below is pure; the I/O is in `watch.mjs`.
+ */
+
+/** The protocol this watcher speaks. A server that does not is a 426 (`protocol`). */
+export const LISTEN_PROTOCOL = 1;
+
+/** The `open` door. */
+export const LISTEN_OPEN_PATH = "/api/agent/listen";
+
+/** A legacy watch asks `open` again this often, so a server that turns the contract on reaches a running watcher. */
+export const LISTEN_PROBE_MS = 14 * 60_000;
+
+/** Rule 1: a ticket that ends inside this window is not used for a reconnect; the watcher opens first. */
+export const LISTEN_TICKET_MARGIN_MS = 5 * 60_000;
+
+/** Rule 6: the failure count returns to 0 after a stream that lived this long. */
+export const LISTEN_HEALTHY_MS = 30_000;
+
+/** Rule 6's ceiling and base: a wait in 0 to min(60 s, 1 s x 2^n). */
+export const LISTEN_BACKOFF_BASE_MS = 1000;
+export const LISTEN_BACKOFF_CAP_MS = 60_000;
+
+/** Rule 9: after a 402 (or `bye plan`) the watcher asks again after this long, or when the sign-in changes. */
+export const LISTEN_PLAN_WAIT_MS = 6 * 60 * 60_000;
+
+/** The server's `HOLDER_RE` (`src/lib/agent-listen.ts`). */
+export const LISTEN_HOLDER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** Rule 7's random part, the server's `LISTEN_CLIENT_RULES.retryAfterJitter`. */
+export const LISTEN_RETRY_AFTER_JITTER = 0.2;
+
+/**
+ * Rule 6, FULL JITTER: a random wait in 0 to min(60 s, 1 s x 2^n), where n is
+ * the count of failures in a row.
+ */
+export function listenBackoffMs(failures, random = Math.random) {
+  const ceiling = Math.min(LISTEN_BACKOFF_CAP_MS, LISTEN_BACKOFF_BASE_MS * 2 ** Math.min(Math.max(0, failures), 16));
+  return Math.floor(random() * ceiling);
+}
+
+/**
+ * Rule 7: after a 429 or a 503, wait `Retry-After` plus a random 0 to 20%,
+ * never less. `fallbackSeconds` when the header is missing or not a number.
+ */
+export function retryAfterMs(header, fallbackSeconds, random = Math.random) {
+  const seconds = /^\d+$/.test(String(header ?? "").trim()) ? Number(String(header).trim()) : fallbackSeconds;
+  const base = Math.max(1, seconds) * 1000;
+  return Math.round(base + random() * base * LISTEN_RETRY_AFTER_JITTER);
+}
+
+/**
+ * The body of `open` for this watch. A session the watcher registered goes
+ * in `sessions` (the server registers it again in the same call, so the
+ * fields are the registration's own) with its item lane and its messages;
+ * with no session (the registration failed) the watch is a `watch` of the
+ * item tag and of the name, as the old lanes are without a session.
+ */
+export function listenOpenBody(config, holder, presenceBody, sessionId) {
+  if (sessionId) return listenOpenBodyMany(holder, [listenSessionEntry(config, presenceBody)]);
+  const messageLane = config.lanes.find((lane) => lane.kind === "messages");
+  const to = messageLane?.to ?? null;
+  return {
+    protocol: LISTEN_PROTOCOL,
+    holder,
+    format: "sse",
+    watch: { items: listenItems(config), ...(to ? { messages: { to } } : {}) },
+  };
+}
+
+/** The item lane of this watch, as `open` takes it: the tag, from a person. */
+function listenItems(config) {
+  const itemLane = config.lanes.find((lane) => lane.kind === "items");
+  return itemLane ? [{ tag: itemLane.tag, source: "human" }] : [];
+}
+
+/**
+ * ONE SESSION OF AN `open`: the registration's own fields, this watch's item
+ * lane and its messages. A member of the per-machine helper sends its entry
+ * to the leader (`helper.mjs`), so each session keeps its own tag and name.
+ */
+export function listenSessionEntry(config, presenceBody) {
+  return { ...presenceBody, items: listenItems(config), messages: true };
+}
+
+/**
+ * The body of an `open` that carries several sessions on one stream: the
+ * per-machine helper's leader sends one entry for each member
+ * (`listenSessionEntry`), under the helper's own holder.
+ */
+export function listenOpenBodyMany(holder, entries) {
+  return { protocol: LISTEN_PROTOCOL, holder, format: "sse", sessions: entries };
+}
+
+/** A url body's host, for a card with no title and no file (the server's `hostOf`). */
+function hostOf(body) {
+  try {
+    return new URL(String(body ?? "").trim()).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * THE WAKE LINE OF AN `item` EVENT. The wire carries no title, size or
+ * sender, so the watcher reads the card with its own credential
+ * (`GET /api/items/<id>`) and builds the server's doorbell from it, by the
+ * server's own rule (`doorbellFor` in `src/lib/item-feed.ts`): the title,
+ * else the first file's name, else a url's host, else "untitled"; the files'
+ * total size; the card's own spelling of the watched tag; the key's name for
+ * an agent's card, else the device's. A vault, secret or locked card is no
+ * doorbell (null), and the server never sends one.
+ *
+ * WHAT THE READ DOES NOT GIVE: a bearer's item answer (`serializeItem`)
+ * carries no device name and no file's original name. So the name falls
+ * back to the file's suggested name, and a person's card with no device
+ * name has no sender (null): its line leaves the `from` part out
+ * (`listenDoorbellLine`) rather than say "an unnamed device" about a device
+ * that has a name. Both fields are read when a server sends them.
+ */
+export function doorbellFromItem(item, watchedTag) {
+  if (!item || typeof item !== "object" || item.vault || item.secret || item.locked) return null;
+  const files = Array.isArray(item.files) ? item.files : [];
+  const name =
+    oneLine(item.title) ??
+    oneLine(files[0]?.originalName) ??
+    oneLine(files[0]?.suggestedName) ??
+    (item.kind === "url" ? oneLine(hostOf(item.body)) : null) ??
+    "untitled";
+  const sizeBytes = files.length > 0 ? files.reduce((sum, f) => sum + (count(f?.sizeBytes) ?? 0), 0) : null;
+  const tags = Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === "string") : [];
+  const key = String(watchedTag ?? "").toLowerCase();
+  const tag = tags.find((t) => t.toLowerCase() === key) ?? watchedTag;
+  const sender = item.source === "agent" ? (oneLine(item.originLabel, 60) ?? "an agent") : oneLine(item.deviceLabel, 60);
+  return { itemId: item.id, kind: item.kind, name, sizeBytes, tag, sender };
+}
+
+/**
+ * The doorbell line of a card read (`doorbellFromItem`): the server's
+ * `doorbellLine` when the sender is known, and the same line with no `from`
+ * part when it is not.
+ */
+export function listenDoorbellLine(bell) {
+  if (bell.sender) return doorbellLine(bell);
+  // The same line, with its `, from <sender>` part (always last but the id) left out.
+  return doorbellLine({ ...bell, sender: "x" }).replace(/, from x, (item \S+)$/, ", $1");
+}
+
+/**
+ * The line of an `item` event whose card read did not answer (no answer, a
+ * 5xx): the id and the tag, so the agent can read it itself. A read that
+ * answered 404 prints nothing (the card is gone, or is not one a bearer reads).
+ */
+export function itemUnreadLine(data, tag) {
+  const kind = oneLine(data?.kind, 24) ?? "item";
+  return `${LINE_PREFIX} new ${kind} tagged ${oneLine(tag, 64) ?? "?"}, item ${shortId(data?.itemId)}; read it with get_item`;
+}
+
+/**
+ * The line of a `message` event. The wire carries no sender and no subject
+ * (a wake-up carries ids and closed words only), so the line names the
+ * message and who it is for, and the agent reads it with `check_messages`.
+ * An OWNER message (the event names its target session) keeps the owner's
+ * line exactly (`ownerAudience`, the full session id, `from "you, on the
+ * Agents page"`), which the skill acts on.
+ *
+ * @param {{ messageId?: unknown, targetSessionId?: unknown } | null | undefined} data
+ * @param {{ sessionId?: string | null, name?: string | null }} [who]
+ */
+export function listenMessageLine(data, { sessionId = null, name = null } = {}) {
+  const id = shortId(data?.messageId);
+  const target = typeof data?.targetSessionId === "string" ? data.targetSessionId : null;
+  if (target) return `${LINE_PREFIX} message ${id} ${ownerAudience(target, sessionId)} from ${quoted(OWNER_SENDER_LABEL)}`;
+  const audience = name ? `for ${quoted(name)}` : sessionId ? `for this session ${String(sessionId).toLowerCase()}` : "for this watch";
+  return `${LINE_PREFIX} message ${id} ${audience}; read it with check_messages`;
+}
+
+/** The server's `OWNER_SENDER_LABEL` (`src/lib/agent-conversation-rules.ts`): who an Agents page message is from. */
+export const OWNER_SENDER_LABEL = "you, on the Agents page";
+
+/** The line of an `items` event: a tag rename or merge moved `n` cards onto the watched tag. */
+export function itemsMovedLine(n, tag) {
+  const noun = n === 1 ? "item is" : "items are";
+  return `${LINE_PREFIX} ${n} ${noun} now tagged ${oneLine(tag, 64) ?? "?"}; list them with list_items`;
+}
+
+/**
+ * The line of a `resync` (the cursor could not be used: the journal moved on
+ * past it) and of an `open` that found messages already waiting with no
+ * cursor to replay from: the lists are the truth, so the agent reads them.
+ *
+ * @param {{ messages?: number, tag?: string | null, name?: string | null, resync?: boolean }} what
+ */
+export function listenCatchupLine({ messages = 0, tag = null, name = null, resync = false }) {
+  const parts = [];
+  if (messages > 0 || resync) parts.push(`read ${messages > 0 ? `${messages} waiting ${messages === 1 ? "message" : "messages"}` : "your messages"} with check_messages`);
+  if (resync && tag) parts.push(`list items tagged ${oneLine(tag, 64) ?? "?"} with list_items`);
+  if (parts.length === 0) return null;
+  const who = name ? ` for ${quoted(name)}` : "";
+  return `${LINE_PREFIX} ${resync ? "watch caught up" : "watch started"}${who}: ${parts.join(", and ")}`;
+}
+
+/**
+ * THE SERVER'S 400 SENTENCES THAT SAY THE WATCH ITSELF IS MALFORMED
+ * (`LISTEN_WORDS` in `src/listen/protocol.ts`, pinned key by key in
+ * `tests/unit/passerjack-plugin-listen.test.ts`): a bad holder, format, tag,
+ * source, name or thread, nothing to watch, an owner filter on a destination
+ * key. Asking again cannot fix one, so the watch stops with the server's
+ * sentence. Any other 400 of `open` names the session (its id, or the
+ * registration it carries), which a new registration can fix.
+ */
+export const LISTEN_SHAPE_WORDS = Object.freeze([
+  "Send a JSON object with protocol, holder and format.",
+  "holder must be 8 to 64 letters, digits, dashes or underscores, one for each listening process.",
+  "format must be sse or lines.",
+  "Each tag must be a tag name of at most 80 characters.",
+  "source must be human or agent.",
+  "to must be a mailbox name.",
+  "thread must be a thread id from a message.",
+  "Send at least one session or a watch.",
+  "A destination key sends protocol, holder and format only.",
+]);
+
+/**
+ * What a 400 of `open` is about: `shape` (one of `LISTEN_SHAPE_WORDS`, or
+ * `sessions must be a list of at most <n> sessions.`) or `session`.
+ */
+export function listenBadRequestKind(body) {
+  let error = null;
+  try {
+    const parsed = JSON.parse(body);
+    error = parsed && typeof parsed.error === "string" ? parsed.error : null;
+  } catch {
+    // Not JSON: not one of the shape sentences.
+  }
+  if (error === null) return "session";
+  if (LISTEN_SHAPE_WORDS.includes(error) || /^sessions must be a list of at most \d+ sessions\.$/.test(error)) return "shape";
+  return "session";
+}
+
+/**
+ * What a `bye` asks of the client (rules 1 to 5): `retry` the same ticket
+ * after its wait (`lifetime`, `deploy`), `reopen` first (`ticket`, and
+ * `revoked`, whose `open` then says whether the credential still works),
+ * `stop` with no line (`replaced`: another stream holds this holder or its
+ * session), `plan` (wait as for a 402). A reason this watcher does not know
+ * is a network end (rule 6).
+ */
+export function byeAction(reason) {
+  if (reason === "lifetime" || reason === "deploy") return "retry";
+  if (reason === "ticket" || reason === "revoked") return "reopen";
+  if (reason === "replaced") return "stop";
+  if (reason === "plan") return "plan";
+  return "failed";
+}
+
+/** A uuid, lowercased, or null: the only id a card read or a line puts in a path. */
+export function uuidOrNull(value) {
+  return typeof value === "string" && UUID_RE.test(value) ? value.toLowerCase() : null;
+}
+
+/**
+ * Whether the stream URL that `open` answered may carry the ticket: the
+ * watcher's own origin, or an https host under it (milestone 5 hands out
+ * `https://listen.passerjack.com/...` for `https://passerjack.com`). Anything
+ * else is refused: a ticket is a bearer for the stream, and it goes to no
+ * host that the watcher's own origin did not name.
+ */
+export function listenUrlAllowed(raw, origin) {
+  let url;
+  let base;
+  try {
+    url = new URL(String(raw));
+    base = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  if (url.origin === base.origin) return true;
+  return url.protocol === "https:" && base.protocol === "https:" && url.port === "" && url.hostname.endsWith(`.${base.hostname}`);
+}
+
+/** The cursor a listen stream may resume from: the server's opaque token, printable and short, or null. */
+export function listenCursorOrNull(value) {
+  return typeof value === "string" && /^[A-Za-z0-9._~-]{1,512}$/.test(value) ? value : null;
 }

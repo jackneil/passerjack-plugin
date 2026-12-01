@@ -260,6 +260,53 @@ export function removeJsonIfOwned(file, owned) {
  * @param {{ platform?: string, indent?: number }} [options]
  */
 export function writeJsonAtomic(file, value, { platform = process.platform, indent = 0 } = {}) {
+  const temp = writeTemp(file, value, platform, indent);
+  try {
+    renameWithRetry(temp, file);
+    if (platform !== "win32") fs.chmodSync(file, 0o600);
+  } catch (err) {
+    fs.rmSync(temp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * THE ONE CREATE-ONCE WRITE: `value` lands at `file` only when no file is
+ * there yet, and a reader never sees half of it. The same temporary file as
+ * `writeJsonAtomic`, then a hard link to `file` (which refuses to replace a
+ * file that is there) instead of a rename (which replaces it). Answers true
+ * when this call made the file, false when a file was there already (another
+ * process made it first: read that one). Throws on any other failure (a
+ * folder that refuses hard links, a folder that is not writable), with the
+ * temporary file removed. The per-machine helper's secret uses it
+ * (`helper.mjs`), because two processes that each made their own secret
+ * would each derive another address and hold two streams that replace each
+ * other.
+ *
+ * @param {string} file
+ * @param {unknown} value
+ * @param {{ platform?: string }} [options]
+ */
+export function writeJsonOnce(file, value, { platform = process.platform } = {}) {
+  const temp = writeTemp(file, value, platform, 0);
+  try {
+    fs.linkSync(temp, file);
+    return true;
+  } catch (err) {
+    if (err?.code === "EEXIST") return false;
+    throw err;
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * The temporary file of both writes: `.<name>.<pid>.<random>.tmp` beside
+ * `file`, made with O_EXCL and mode 0600, synced to disk. The folder is made
+ * 0700, and tightened only when this call made it. Answers the temporary
+ * file's path; the caller publishes or removes it.
+ */
+function writeTemp(file, value, platform, indent) {
   const dir = path.dirname(file);
   const created = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (platform !== "win32" && created !== undefined) fs.chmodSync(dir, 0o700);
@@ -272,12 +319,11 @@ export function writeJsonAtomic(file, value, { platform = process.platform, inde
     } finally {
       fs.closeSync(fd);
     }
-    renameWithRetry(temp, file);
-    if (platform !== "win32") fs.chmodSync(file, 0o600);
   } catch (err) {
     fs.rmSync(temp, { force: true });
     throw err;
   }
+  return temp;
 }
 
 /** How long a rename may keep being refused before the write fails. */
