@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * The plugin's hook command: `node hook.mjs stop|permission|idle|tool|prompt|start|request`,
+ * The plugin's hook command:
+ * `node hook.mjs stop|permission|idle|tool|prompt|start|pretool|batch|request`,
  * run by Claude Code (`hooks/hooks.json`; `tool` for both PostToolUse and
- * PostToolUseFailure) with the hook's JSON on stdin: every
+ * PostToolUseFailure, `pretool` for PreToolUse of a question only, `batch` for
+ * PostToolBatch) with the hook's JSON on stdin: every
  * event as an ASYNC hook, except `request` (PermissionRequest), the one
  * SYNCHRONOUS hook, which may print a decision. The decisions are
  * `hook-core.mjs`; this file gives them the real clock, the real transcript,
@@ -14,7 +16,8 @@
  * `PASSERJACK_SHARE_LAST_MESSAGE=0`) goes to the owner's own PasserJack
  * account and is shown on the Agents page. It never pushes a phone. The
  * request hook also sends the tool's input (the one place it goes, design
- * `docs/plans/2026-11-26-remote-permission/design.html`, D1), long-polls
+ * `docs/plans/2026-11-26-remote-permission/design.html`, D1; for a question,
+ * not with `PASSERJACK_SHARE_QUESTIONS=0`), long-polls
  * `GET /api/sessions/<id>/permissions/<requestKey>?wait=25`, and posts
  * `POST /api/sessions/<id>/permissions/<requestKey>` with `close` or `push`.
  * Every request reads the bearer again: the watcher's renewal ends the old
@@ -46,15 +49,27 @@ import path from "node:path";
 import { authIdentity, hookBearer, loadAuth, remoteMark } from "./credentials.mjs";
 import { POLL_MARGIN_MS, POLL_TIMEOUT_MS, POLL_WAIT_S, POST_TIMEOUT_MS, runHook, SIGN_TICK_MS, TRANSCRIPT_TAIL_BYTES } from "./hook-core.mjs";
 import { childCommandsOf, childrenOf } from "./programs.mjs";
-import { claudeKey, linksDir, processAlive, readHookState, readLink, updateHookState } from "./session-link.mjs";
+import {
+  addAnswersOff,
+  claudeKey,
+  linksDir,
+  processAlive,
+  readAnswersOff,
+  readClaudeSession,
+  readHookState,
+  readLink,
+  updateHookState,
+} from "./session-link.mjs";
 import { notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed } from "./watch-core.mjs";
 
-const VERSION = "0.5.3";
+const VERSION = "0.6.0";
 
 /** The events `hooks/hooks.json` runs this file for. */
-const EVENTS = new Set(["stop", "permission", "idle", "tool", "prompt", "start", "request"]);
+const EVENTS = new Set(["stop", "permission", "idle", "tool", "prompt", "start", "pretool", "batch", "request"]);
+/** A hook that SIGTERM stopped leaves by now: Claude Code kills it 1.4 s after the signal. */
+const STOP_CAP_MS = 1350;
 /** The most stdin read: a turn's last message can be long, and the rest is cut. */
 const MAX_STDIN_BYTES = 8 * 1024 * 1024;
 
@@ -280,6 +295,24 @@ async function poll(link, key, signs, waitS = POLL_WAIT_S, probe = null) {
   }
 }
 
+/**
+ * SIGTERM, for the request hook of a question only: `fn` writes and posts how
+ * it ended, and the process then leaves. `false` from it means that an answer
+ * is handed out, so the process stays and prints it. Any other hook keeps the
+ * default, and the signal ends it at once.
+ */
+function onStop(fn) {
+  process.on("SIGTERM", () => {
+    setTimeout(() => process.exit(0), STOP_CAP_MS);
+    fn().then(
+      (leave) => {
+        if (leave) process.exit(0);
+      },
+      () => process.exit(0),
+    );
+  });
+}
+
 async function main() {
   const event = process.argv[2];
   if (!EVENTS.has(event)) return null;
@@ -291,10 +324,13 @@ async function main() {
   // carries the tool's whole answer (a file read can be megabytes). Almost
   // every one finds no permission mark, so it leaves before it reads or
   // parses its stdin (/dcr wave 2). `runHook` reads the mark again under its
-  // lock when there is one.
-  if (event === "tool") {
+  // lock when there is one. PostToolBatch carries every answer of its batch,
+  // and only a question's entry and a released prompt have a use for it.
+  if (event === "tool" || event === "batch") {
     const seen = readHookState(dir, key);
-    if (!seen?.pending && !seen?.requests.length) return null;
+    const wanted =
+      seen?.calls.length || seen?.released.length || (event === "tool" ? seen?.pending || seen?.requests.length : seen?.requests.some((r) => r.ask));
+    if (!wanted) return null;
   }
   let input = {};
   try {
@@ -317,7 +353,7 @@ async function main() {
     },
     post,
     state: () => readHookState(dir, key),
-    update: (fn) => updateHookState(dir, key, fn),
+    update: (fn, options) => updateHookState(dir, key, fn, options),
     // The children of this Claude Code process, other than this hook's own line.
     children: () => (key ? childrenOf(Number(key)) : Promise.resolve(null)),
     // The same children with their command lines, for the request hook's
@@ -335,9 +371,14 @@ async function main() {
     remote: remoteAllowed,
     request: (link, body) => sessionCall(link, "POST", `/api/sessions/${link.sessionId}/state`, { body }),
     poll,
-    action: async (link, requestKey, body) =>
-      (await sessionCall(link, "POST", `/api/sessions/${link.sessionId}/permissions/${requestKey}`, { body })).status,
+    action: async (link, requestKey, body, options = {}) =>
+      (await sessionCall(link, "POST", `/api/sessions/${link.sessionId}/permissions/${requestKey}`, { ...options, body })).status,
     trace,
+    // A question's own (`runQuestion` in hook-core.mjs).
+    claudeSession: () => readClaudeSession(key, process.env),
+    answersOff: () => readAnswersOff(dir),
+    addAnswersOff: (version) => addAnswersOff(dir, version),
+    onStop,
   });
   // Only the request hook prints, and only a decision object.
   return event === "request" && out && typeof out === "object" ? out : null;

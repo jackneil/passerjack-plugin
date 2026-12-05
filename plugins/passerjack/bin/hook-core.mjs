@@ -9,13 +9,16 @@
  * ONE MECHANISM, "post after a minute unless the session moved": a hook
  * records where the session is, waits until a minute has passed, and posts
  * only when nothing moved.
- *   - Stop: when `background_tasks` lists live work other than the PasserJack
- *     watcher itself, the session waits on that work and not on the person,
- *     so nothing is posted. Else the hooks' turn counter is read at once and
- *     the transcript's size after a short settle (the transcript takes its
- *     last lines about a second after Stop, measured on 2026-11-25), and
- *     `idle` is posted with the turn's last message (`last_assistant_message`)
- *     unless `PASSERJACK_SHARE_LAST_MESSAGE` is exactly `0`, only when the
+ *   - Stop: `turn_ended` is posted AT ONCE (0.6.0), with the turn's last
+ *     message (`last_assistant_message`, unless
+ *     `PASSERJACK_SHARE_LAST_MESSAGE` is exactly `0`) and the number of
+ *     background agents and shells that still run. Then, when
+ *     `background_tasks` lists a live AGENT, the session waits on that work
+ *     and not on the person, so no `idle` is posted. A live shell (a
+ *     development server) does not stop it. Else the hooks' turn counter is
+ *     read at once and the transcript's size after a short settle (the
+ *     transcript takes its last lines about a second after Stop, measured on
+ *     2026-11-25), and `idle` is posted with the same message, only when the
  *     counter AND the size did not move. The counter is the hooks' own
  *     (`updateHookState` in `session-link.mjs`): every prompt and every
  *     session start (a `/clear`, a resume, a compaction) bumps it, so a late
@@ -40,11 +43,14 @@
  *     posted, which resolves the permission row. A tool call whose
  *     `tool_use_id` is not the marked one (a parallel tool, a subagent's)
  *     clears nothing. A request hook's entry goes only with its own call
- *     (`withoutFinished`), and nothing is posted for it.
+ *     (`withoutFinished`), and nothing is posted for it. While a question
+ *     waits, no `working` is posted: the server closes each open ask of the
+ *     session by that word.
  *   - UserPromptSubmit: bump the counter, clear the mark, and post `working`
  *     for every prompt the person TYPED. A turn that a monitor line starts
- *     arrives as a `<task-notification>` prompt, and it says nothing about the
- *     person. EVERY typed prompt, not only one after a posted wait: a question
+ *     arrives as a `<task-notification>` prompt. It says nothing about the
+ *     person, so it posts `machine_turn` (0.6.0), which closes no ask. EVERY
+ *     typed prompt, not only one after a posted wait: a question
  *     the agent asked and the person answered at the terminal inside the
  *     minute has no posted wait, and without this post the next turn's `idle`
  *     would push that answered question to the phone (C9). The server answers
@@ -64,12 +70,46 @@
  *     the prompt was answered at the terminal ends it with no output. It
  *     asks for the push itself after a minute, so the Notification waiter
  *     and `idle_prompt` do nothing while a request hook's row is accepted.
+ *   - A QUESTION (`AskUserQuestion`, plugin 0.6.0, design
+ *     `docs/plans/2026-12-03-agents-like-being-there/index.html`, section 5.2)
+ *     takes the same hook on a path of its own (`runQuestion`). Two more
+ *     events help it, both in the background: PreToolUse (`pretool`) writes
+ *     the call's id, which PermissionRequest does not carry, and
+ *     PostToolBatch (`batch`) sees the calls that end with no PostToolUse.
+ *     PostToolUse and PostToolBatch say how the question closed. The processes
+ *     agree through the hooks' state, and one write under its lock decides
+ *     which of them closes the row (`closeQuestion`). SIGTERM (Esc, or the end
+ *     of the session) is the last sign. Each hook also posts what a process
+ *     that is gone left there (`flushQuestions`). The rules of the question
+ *     itself are in `ask-core.mjs`.
  *
  * SILENT ON EVERY FAILURE: nothing is ever printed (not the message, not a
  * question, not a credential), and the hook exits 0 whatever happened. The
  * one exception is the request hook's decision, ONE JSON object on stdout,
  * printed only when the owner answered from PasserJack (or for a reply tool).
+ * A failure leaves the dialog to the person, and no hook may slow the terminal:
+ * each wait, each lock and each request has a limit.
  */
+
+import {
+  ASK_PROTOCOL,
+  ASK_TOOL,
+  askCallText,
+  askClose,
+  askInput,
+  claudeAnswers,
+  claudeWalked,
+  codePoints,
+  notUsedOutcome,
+  OUTCOME_BY,
+  ownerAnswer,
+  reportedOutcome,
+  stableJson,
+  STRUCTURED_OUTCOMES,
+  WEAK_OUTCOMES,
+} from "./ask-core.mjs";
+
+export { codePoints, stableJson };
 
 /** How long after Stop the transcript's size is taken as the baseline. */
 export const SETTLE_MS = 5000;
@@ -182,8 +222,51 @@ export const TRUSTED_MCP_SOURCES = Object.freeze(["user", "local"]);
 export const NO_DIALOG_MODES = Object.freeze(["dontAsk", "bypassPermissions"]);
 /** The sign that the watcher's link is gone or names another session: the row closes as `gone`, never `terminal`. */
 const LINK_GONE = "link-gone";
-/** Tools whose Allow needs an `updatedInput` (the answers, the plan) that PasserJack cannot give: the dialog decides. */
-export const NEEDS_INPUT_TOOLS = Object.freeze(["AskUserQuestion", "ExitPlanMode"]);
+/**
+ * Tools whose Allow needs an `updatedInput` that PasserJack cannot give: the
+ * dialog decides. `AskUserQuestion` was here until 0.6.0. Its answers are such
+ * an input, and the question path makes it (`runQuestion`).
+ */
+export const NEEDS_INPUT_TOOLS = Object.freeze(["ExitPlanMode"]);
+
+// ---------------------------------------------------------------------------
+// A QUESTION (AskUserQuestion, 0.6.0). Each number is a time limit: no path of
+// a question may block the terminal.
+
+/** The most request entries, shell claims and question calls that a hooks' state keeps. */
+export const MAX_REQUEST_MARKS = 32;
+/**
+ * How long the entry of a question stays after a close with a weak word: a
+ * later proof (a PostToolUse) then replaces the word. A copy of the server's
+ * `PERMISSION_RERESOLVE_MS`, pinned by the request test.
+ */
+export const POSTED_KEPT_MS = 120_000;
+/** How long an outcome that could not be posted stays. The server's sweep closed such a row long before. */
+export const UNPOSTED_KEPT_MS = 600_000;
+/** The request hook's wait for the outcome when the transcript holds the call's result first. */
+export const RESULT_GRACE_MS = 1000;
+/** PostToolBatch comes 10 to 100 ms after PostToolUse (walked): how long its hook waits for that one's outcome. Under `RESULT_GRACE_MS`. */
+export const BATCH_SETTLE_MS = 500;
+/** How much longer it waits before it says `rejected`, a word that the server never replaces. */
+export const REJECTED_WAIT_MS = 2000;
+/** The steps of these waits. */
+const OUTCOME_STEP_MS = 100;
+/** The longest one close of a question may take. With no answer, the next hook posts it again (the flush). */
+export const CLOSE_TIMEOUT_MS = 4000;
+/** The wait before the one retry of a close that got an answer which a later try can fix (a 401 race, a 429, a 5xx). */
+const CLOSE_RETRY_MS = 500;
+/** An outcome younger than this can still be in the post of the process that wrote it: a tool's hook leaves it alone. */
+export const FLUSH_AFTER_MS = 10_000;
+/** The wait before the one retry of `turn_ended`. */
+export const TURN_ENDED_RETRY_MS = 2000;
+/**
+ * What a hook that SIGTERM stops may spend: Claude Code kills it 1.4 s after
+ * the signal (walked). The state first, then one POST.
+ */
+export const STOP_LOCK_MS = 200;
+export const STOP_POST_MS = 1000;
+/** The wait of that hook for an outcome, when the transcript already holds the call's result. */
+const STOP_GRACE_MS = 300;
 /**
  * Claude Code's shell tools: their input shows as the command as it is
  * (`shownInput`). Every harness names its own (`shellTools` on each adapter
@@ -221,19 +304,46 @@ export function isOwnWatcher(task, pluginRoot) {
   return Boolean(pluginRoot && command.includes(pluginRoot)) || /passerjack/i.test(command);
 }
 
-/** Does the session wait on live background work (not on the person)? */
-export function waitsOnWork(tasks, pluginRoot) {
-  if (!Array.isArray(tasks)) return false;
-  return tasks.some((task) => {
+/**
+ * The live background tasks of a Stop, this plugin's watcher left out: agents
+ * and shells (0.6.0). A `shell` and a `monitor` are commands that run beside the
+ * session, and both count as shells: a plugin's monitor runs for as long as the
+ * session does. Each other type, and none, is an agent, so a kind that this code
+ * does not know still holds the session in "Working" (walked on 2.1.335:
+ * `subagent`, `shell` and `monitor`).
+ */
+export function backgroundWork(tasks, pluginRoot) {
+  const live = (Array.isArray(tasks) ? tasks : []).filter((task) => {
     const status = typeof task?.status === "string" ? task.status.toLowerCase() : "";
     return LIVE_TASK_STATES.has(status) && !isOwnWatcher(task, pluginRoot);
   });
+  const shells = live.filter((task) => task.type === "shell" || task.type === "monitor").length;
+  return { agents: live.length - shells, shells };
 }
 
-/** A prompt the person typed, as opposed to a turn a monitor line or a task started. */
+/**
+ * Does the session wait on live background work, and not on the person? Only
+ * an agent holds it: it reports, and the session goes on. A dev server or a
+ * log tail in a shell runs for days, and until 0.6.0 such a session read
+ * "Working" with no end.
+ */
+export function waitsOnWork(tasks, pluginRoot) {
+  return backgroundWork(tasks, pluginRoot).agents > 0;
+}
+
+/**
+ * How the prompt of a turn that no person typed begins: a monitor line or a
+ * finished task, the report of a background agent (auto mode hands it back as
+ * `<agent-message`, walked on 2.1.332 to 2.1.336), a message of another
+ * session or a teammate, a channel event. Claude Code's transcript has one more
+ * line in front of such a message, and the hook's payload does not.
+ */
+const MACHINE_PROMPT_RE =
+  /^\s*(?:Another Claude session sent a message:\s*)?<(?:task-notification|agent-message|cross-session-message|teammate-message|channel)[\s>]/;
+
+/** A prompt the person typed, as opposed to a turn that a monitor line, a task or another agent started. */
 export function typedPrompt(prompt) {
-  if (typeof prompt !== "string") return true;
-  return !prompt.trimStart().startsWith("<task-notification>");
+  return typeof prompt !== "string" || !MACHINE_PROMPT_RE.test(prompt);
 }
 
 /** At most `MAX_SENT_CHARS` characters, whole code points. */
@@ -288,23 +398,6 @@ export function pendingToolName(jsonl) {
   return pendingToolCall(jsonl)?.name ?? null;
 }
 
-/** The characters of a text as Postgres's `char_length` counts them: code points. */
-export function codePoints(text) {
-  return Array.from(text).length;
-}
-
-/** JSON with every object's keys in order, so two inputs compare equal however their keys were ordered. */
-export function stableJson(value) {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
 /**
  * The `tool_use_id` of the call a PermissionRequest is for, from the
  * transcript's tail (the hook's input has no `tool_use_id`): the one pending
@@ -354,11 +447,15 @@ export function callText(toolName, toolInput) {
   return stableJson([typeof toolName === "string" ? toolName : null, toolInput ?? null]);
 }
 
-/** The digest of a call, or null when the hook has no digest (an earlier build's deps). */
+/**
+ * The digest of a call, or null when the hook has no digest (an earlier
+ * build's deps). A question has a text of its own (`askCallText`): the input
+ * of its PostToolUse also holds the answers.
+ */
 function callDigestOf(deps, toolName, toolInput) {
   if (typeof deps.digest !== "function") return null;
   try {
-    return deps.digest(callText(toolName, toolInput));
+    return deps.digest(toolName === ASK_TOOL ? askCallText(toolInput) : callText(toolName, toolInput));
   } catch {
     return null;
   }
@@ -376,15 +473,17 @@ function callDigestOf(deps, toolName, toolInput) {
  * "answered at the terminal" while the dialog was still up. A finished call
  * whose id cleared its own entry clears no other. An entry with neither an id
  * nor a digest (a hooks' state that an earlier build wrote) goes with any
- * finished tool, the old rule.
+ * finished tool, the old rule. A QUESTION's entry never goes here: it stays
+ * until the close of its row got an answer (`questionReported`).
  *
- * @param {{ toolUseId: string | null, call?: string | null }[]} requests
+ * @param {{ toolUseId: string | null, call?: string | null, ask?: boolean }[]} requests
  * @param {string | null} id
  * @param {string | null} call
  */
 export function withoutFinished(requests, id, call) {
   let spent = Boolean(id && requests.some((r) => r.toolUseId === id));
   return requests.filter((r) => {
+    if (r.ask) return true;
     if (id && r.toolUseId === id) return false;
     if (r.toolUseId && id) return true;
     if (!r.toolUseId && !r.call) return false;
@@ -599,18 +698,15 @@ export function claimShell(state, n, runs, alive) {
   const taken = new Set(claims.map((c) => c.pid));
   const free = runs.find((pid) => !taken.has(pid));
   if (free === undefined) return false;
-  if (claims.length >= MAX_SHELL_CLAIMS) claims.shift();
+  if (claims.length >= MAX_REQUEST_MARKS) claims.shift();
   claims.push({ pid: free, n });
   return true;
 }
 
-/** The most shell claims a hooks' state keeps (the same bound as its request marks). */
-const MAX_SHELL_CLAIMS = 32;
-
 /*
  * THE SHAPE RULE OF A SESSION GRANT ENTRY, a copy of `sessionGrantEntries` in
- * the client-safe leaf `src/lib/agent-conversation-rules.ts` (this module has
- * no imports). The leaf is the rule that the server keeps a grant by, that the
+ * the client-safe leaf `src/lib/agent-conversation-rules.ts` (the plugin ships
+ * without `src`). The leaf is the rule that the server keeps a grant by, that the
  * decision door refuses "Allow for this session" by and that the page lists
  * the rules by. `tests/unit/passerjack-plugin-request.test.ts` runs the
  * captured shapes and more than twenty bad entries through this copy and the
@@ -761,6 +857,11 @@ export function denyOutput(note) {
   return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: denyMessage(note) } } };
 }
 
+/** The decision a request hook prints for the owner's answer to a question (`ownerAnswer` made `updatedInput`). */
+export function answerOutput(updatedInput) {
+  return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput } } };
+}
+
 /** The wait after the `attempt`-th failure (1 s doubling), or the server's `retry-after`, at most `RETRY_MAX_MS`. */
 export function retryDelay(attempt, retryAfterMs = null) {
   if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) return Math.min(retryAfterMs, RETRY_MAX_MS);
@@ -823,9 +924,11 @@ async function deferUntilMinute(deps, startedAt) {
 
 /**
  * Run one hook. `event` is `stop`, `permission`, `idle`, `tool`, `prompt`,
- * `start` or `request`; `input` is the parsed stdin. Resolves to what was
- * posted (`idle`, `waiting_permission`, `working`) or null; for `request`,
- * to the decision object to print, or null for no output. Never throws.
+ * `start`, `pretool`, `batch` or `request`; `input` is the parsed stdin.
+ * Resolves to the state word that was posted (`idle`, `waiting_permission`,
+ * `working`, `machine_turn`) or null (a `turn_ended` is not answered); for
+ * `request`, to the decision object to print, or null for no output. Never
+ * throws.
  *
  * The request hook's own deps (`runRequest`): `pid`, `alive(pid)`,
  * `randomKey()`, `remote(link)` (D8: may this hook's bearer get remote
@@ -836,9 +939,16 @@ async function deferUntilMinute(deps, startedAt) {
  * key, body)` (close and push; resolves to the status), `childCommands()`
  * (the children of Claude Code with their command lines, for the shell sign
  * only), `digest(text)` (sha256 hex of a call's text, `callText`) and
- * `trace(...words)`. The `tool` event uses `digest` too.
+ * `trace(...words)`. The `tool` event uses `digest` too, and `stop` uses
+ * `request` for `turn_ended`.
  *
- * @param {"stop" | "permission" | "idle" | "tool" | "prompt" | "start" | "request"} event
+ * A question's own deps: `claudeSession()` (`readClaudeSession` in
+ * `session-link.mjs`: Claude Code's file of this session, or null),
+ * `answersOff()` and `addAnswersOff(version)` (the versions that refused an
+ * answer), and `onStop(fn)` (run `fn` at SIGTERM; it answers false when the
+ * process must go on to print).
+ *
+ * @param {"stop" | "permission" | "idle" | "tool" | "prompt" | "start" | "pretool" | "batch" | "request"} event
  * @param {Record<string, unknown>} input
  * @param {{
  *   env: Record<string, string | undefined>,
@@ -869,13 +979,29 @@ export async function runHook(event, input, deps) {
         // this hook does not know end them, as before.
         if (input.source !== "compact") {
           s.requestTurn = (s.requestTurn ?? 0) + 1;
-          s.requests = [];
+          endRequests(s, deps);
         }
       });
+      await flushQuestions(deps);
       return null;
     }
 
     if (event === "request") return await runRequest(input, deps, startedAt, transcript);
+
+    if (event === "pretool") {
+      await questionCalled(input, deps, startedAt);
+      return null;
+    }
+
+    if (event === "batch") {
+      // A "No" at the computer has no PostToolUse, so a released prompt can end here.
+      if (deps.state()?.released?.length) {
+        const calls = Array.isArray(input.tool_calls) ? input.tool_calls : [];
+        await releasedAnswered(deps, calls.map((c) => ({ id: callId(c?.tool_use_id), call: callDigestOf(deps, c?.tool_name, c?.tool_input) })));
+      }
+      await questionBatch(input, deps);
+      return null;
+    }
 
     if (event === "prompt") {
       // Every prompt is a sign of life, a monitor's turn too: a Stop waiter of
@@ -890,19 +1016,29 @@ export async function runHook(event, input, deps) {
         s.pending = null;
         if (typed) {
           s.requestTurn = (s.requestTurn ?? 0) + 1;
-          s.requests = [];
+          endRequests(s, deps);
+          // The `working` below resolves what they left open on the page.
+          s.released = [];
         }
       });
-      if (!typed) return null;
+      // Before the state word: `working` closes every open ask of the session on
+      // the server, and a question that has a better word must get it first.
+      await flushQuestions(deps);
       const link = deps.link();
       if (!link) return null;
-      return (await deps.post(link, { state: "working" })) ? "working" : null;
+      // A turn that no person typed (0.6.0): the session works, and a prompt that is up stays up.
+      const state = typed ? "working" : "machine_turn";
+      return (await deps.post(link, { state })) ? state : null;
     }
 
     if (event === "tool") {
       // Most PostToolUse fires find no mark: read first, lock only when there is one.
       const seen = deps.state();
-      if (!seen?.pending && !seen?.requests?.length) return null;
+      if (!seen?.pending && !seen?.requests?.length && !seen?.calls?.length && !seen?.released?.length) return null;
+      if (seen.released?.length) await releasedAnswered(deps, [{ id: callId(input.tool_use_id), call: callDigestOf(deps, input.tool_name, input.tool_input) }]);
+      const ours = input.tool_name === ASK_TOOL && (await questionReported(input, deps));
+      await flushQuestions(deps, FLUSH_AFTER_MS);
+      if (!seen.pending && !seen.requests?.some((r) => !r.ask)) return null;
       const id = typeof input.tool_use_id === "string" ? input.tool_use_id : null;
       const finished = seen.requests?.length ? callDigestOf(deps, input.tool_name, input.tool_input) : null;
       const cleared = await deps.update((s) => {
@@ -915,7 +1051,11 @@ export async function runHook(event, input, deps) {
         if (!p) return null;
         if (p.toolUseId && id && id !== p.toolUseId) return null;
         s.pending = null;
-        return p;
+        // `working` closes every open ask of the session on the server, so it
+        // never goes while a question waits, and never for a question whose own
+        // close went (0.6.0): only for a prompt that the waiter posted.
+        if (s.requests.some((r) => openQuestion(r) && (!deps.alive || deps.alive(r.pid)))) return null;
+        return ours && !p.posted ? null : p;
       });
       if (!cleared) return null;
       const link = deps.link();
@@ -947,34 +1087,39 @@ export async function runHook(event, input, deps) {
     }
 
     const link = deps.link();
-    if (!link || !transcript) return null;
+    if (!link) return null;
 
     if (event === "stop") {
       // The turn ended: a permission prompt that was up was answered (a denied
       // one runs no tool, so no PostToolUse clears it).
-      // A request hook's entry goes too, but NOT while live background work
-      // runs: a background agent's prompt can still be up after the main
-      // turn ended, and its hook must keep the owner's answer path.
+      // A request hook's entry goes too, but NOT while a background agent
+      // runs: its prompt can still be up after the main turn ended, and its
+      // hook must keep the owner's answer path.
+      const background = backgroundWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT);
       const busy = waitsOnWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT);
       const turn = await deps.update((s) => {
         s.pending = null;
-        if (!busy) s.requests = [];
+        if (!busy) endRequests(s, deps);
         return s.turn;
       });
-      if (busy) return null;
+      if (!busy) await releasedAnswered(deps, null);
+      await flushQuestions(deps);
+      // THE TURN'S WORDS, at once and at each turn end (0.6.0): before the gates
+      // below, which decide only if the session waits for the person. Until
+      // then, 92% of the turn-end texts never arrived.
+      await postTurnEnded(deps, link, lastMessageOf(input, deps.env), background);
+      if (busy || !transcript) return null;
       await deps.sleep(SETTLE_MS);
       const baseline = deps.size(transcript);
       if (baseline === null) return null;
       if (!(await stillAfterMinute(deps, transcript, baseline, startedAt))) return null;
       // A prompt or a session start inside the minute: that turn's `working` stands.
       if (turn !== null && deps.state()?.turn !== turn) return null;
-      const body = { state: "idle" };
-      const text = input.last_assistant_message;
-      if (deps.env.PASSERJACK_SHARE_LAST_MESSAGE !== "0" && typeof text === "string" && text.trim()) {
-        body.lastMessage = clipText(text);
-      }
-      return (await deps.post(link, body)) ? "idle" : null;
+      // The text again, for a server that does not know `turn_ended`. One that does writes no second entry for it.
+      return (await deps.post(link, { state: "idle", ...lastMessageOf(input, deps.env) })) ? "idle" : null;
     }
+
+    if (!transcript) return null;
 
     if (event === "permission") {
       if (input.notification_type !== undefined && input.notification_type !== "permission_prompt") return null;
@@ -1106,7 +1251,8 @@ async function postRequestRow(io, key, body) {
     io.trace(...(sign ? ["not-accepted", ...signWords(io, sign)] : ["not-accepted"]));
     if (mayHaveRow && !clear) {
       const by = sign ? io.closeBy(sign) : "gone";
-      io.trace(`close-${by}`, await io.action(key, { action: "close", by }));
+      if (io.finish) await io.finish(key, sign ?? "not-accepted");
+      else io.trace(`close-${by}`, await io.action(key, { action: "close", by }));
     }
   }
   return { accepted, status: last.status, answer: last.answer ?? null, sign };
@@ -1135,7 +1281,9 @@ async function postRequestRow(io, key, body) {
  *   5. The long poll (`io.poll`), up to `POLL_WAIT_S` seconds, the signs read
  *      during it. `allowed` or `denied` is the take: the decision goes back to
  *      the caller, which prints it or closes the row as `terminal`. `closed`
- *      or `unknown` ends it, with ONE exception: a `closed` that follows a run
+ *      or `unknown` ends it, and so does `released` (0.6.0: the owner pressed
+ *      "Show it in Claude Code", and the server closed the row), with ONE
+ *      exception: a `closed` that follows a run
  *      of failed polls at least `PERMISSION_SWEEP_AFTER_MS` long can be the
  *      server's sweep (the hook could not stamp its poll), and the prompt is
  *      still up (no sign), so the prompt is posted again with a fresh key, at
@@ -1150,7 +1298,16 @@ async function postRequestRow(io, key, body) {
  *      next poll waits 2, 4, 8, then 16 s (/dcr wave 1 finding 16). Else at
  *      least `POLL_MIN_GAP_MS` between two polls.
  *   7. A failed poll: a status that a later try can fix waits `retryDelay`
- *      (with `retry-after`); any other (a 403, a 404, a 400) ends it.
+ *      (with `retry-after`); any other (a 403, a 404, a 400) ends it. The tries
+ *      have no end of their own, because the terminal shows the prompt while
+ *      the hook waits. A plan whose prompt shows NOWHERE while the hook waits (a
+ *      background agent's question) has `letGoAfterMs`: that long with no
+ *      answered poll ends the wait as `unreachable`.
+ *
+ * A QUESTION (`runQuestion`) gives two more: `refuses(answer)` reads the
+ * server's answer to an accepted post and can name a sign that ends the wait,
+ * and `finish(key, sign)` takes the place of the plain close, because the
+ * close of a question says how it ended. It owns the hooks' state too.
  *
  * @param {{
  *   now: () => number,
@@ -1165,10 +1322,12 @@ async function postRequestRow(io, key, body) {
  *   openSign?: (answer: Record<string, unknown>) => string | null,
  *   closeBy: (sign: string) => "terminal" | "gone",
  *   accepted?: (key: string) => Promise<unknown>,
+ *   refuses?: (answer: unknown) => string | null,
+ *   finish?: (key: string, sign: string) => Promise<void>,
  *   rekey?: (oldKey: string, newKey: string) => Promise<unknown>,
  *   randomKey: () => string,
  * }} io
- * @param {{ key: string, body: Record<string, unknown>, startedAt: number, deadline: number, pushAfterMs?: number }} plan
+ * @param {{ key: string, body: Record<string, unknown>, startedAt: number, deadline: number, pushAfterMs?: number, letGoAfterMs?: number }} plan
  * @returns {Promise<
  *   | { kind: "decision", key: string, answer: Record<string, unknown> }
  *   | { kind: "not-accepted", key: string, status: number, answer: unknown, sign: string | null }
@@ -1185,9 +1344,12 @@ export async function askOwner(io, plan) {
   };
   const endOn = async (sign) => {
     io.trace(...signWords(io, sign));
-    await close(io.closeBy(sign));
+    if (io.finish) await io.finish(key, sign);
+    else await close(io.closeBy(sign));
     return /** @type {const} */ ({ kind: "ended", key, why: sign });
   };
+  const refused = io.refuses?.(posted.answer) ?? null;
+  if (refused) return endOn(refused);
   const pushAfter = plan.pushAfterMs ?? PERMISSION_PUSH_AFTER_MS;
   let pushed = false;
   // When the push is due: the minute, then `retryDelay` after each try that a later try can fix.
@@ -1202,7 +1364,8 @@ export async function askOwner(io, plan) {
     const left = plan.deadline - io.now();
     if (left < POLL_MARGIN_MS + 1000) {
       io.trace("deadline");
-      await close("gone");
+      if (io.finish) await io.finish(key, "deadline");
+      else await close("gone");
       return { kind: "ended", key, why: "deadline" };
     }
     if (!pushed && io.now() >= pushAt && (!io.mayPush || (await io.mayPush()))) {
@@ -1241,6 +1404,8 @@ export async function askOwner(io, plan) {
         key = next;
         if (!again.accepted) return { kind: "not-accepted", key, status: again.status, answer: again.answer, sign: again.sign };
         await io.accepted?.(key);
+        const stopped = io.refuses?.(again.answer) ?? null;
+        if (stopped) return endOn(stopped);
         // The server resolved the swept entry, and that acknowledged its bell
         // row: a prompt that had pushed asks for the new entry's push at once,
         // so the bell and the Agents count still say that it waits (/dcr
@@ -1255,7 +1420,7 @@ export async function askOwner(io, plan) {
         lastOkAt = io.now();
         continue;
       }
-      if (answer.state === "closed" || answer.state === "unknown") {
+      if (answer.state === "closed" || answer.state === "unknown" || answer.state === "released") {
         io.trace("row", answer.state);
         return { kind: "ended", key, why: String(answer.state) };
       }
@@ -1281,7 +1446,9 @@ export async function askOwner(io, plan) {
     // A 403 or a 404: the row or the session is gone for this bearer. A 400 too.
     if (!transientStatus(res.status)) return { kind: "ended", key, why: `poll-${res.status}` };
     failures += 1;
-    await io.sleep(retryDelay(failures, res.retryAfterMs));
+    const patience = (plan.letGoAfterMs ?? Infinity) - (io.now() - lastOkAt);
+    if (patience <= 0) return endOn("unreachable");
+    await io.sleep(Math.min(retryDelay(failures, res.retryAfterMs), patience));
   }
 }
 
@@ -1292,7 +1459,8 @@ export async function askOwner(io, plan) {
  *   2. No part (no output, the dialog decides): no link (no watcher, a `-p`
  *      run), a mode with no dialog, a tool name the server cannot take
  *      (`TOOL_RE`: the page must say which tool gets the input, /dcr wave 1
- *      finding 68), a tool whose Allow needs an answer PasserJack cannot give,
+ *      finding 68), a tool whose Allow needs an answer PasserJack cannot give
+ *      (a plan; a QUESTION goes to `runQuestion` from here, 0.6.0),
  *      no input to show, a bearer with no remote answers (D8: an environment
  *      key that the watcher did not prove to be the saved sign-in's account),
  *      no token, Claude Code gone, or no hooks' state.
@@ -1350,8 +1518,8 @@ async function runRequest(input, deps, startedAt, transcript) {
     trace("needs-input");
     return null;
   }
-  const shown = shownInput(tool, input.tool_input);
-  if (!shown) {
+  const shown = tool === ASK_TOOL ? null : shownInput(tool, input.tool_input);
+  if (!shown && tool !== ASK_TOOL) {
     trace("no-input");
     return null;
   }
@@ -1361,11 +1529,14 @@ async function runRequest(input, deps, startedAt, transcript) {
     trace("claude-gone");
     return null;
   }
+  // An entry that an earlier hook could not close. This hook waits anyway, so it does not wait for that post.
+  void flushQuestions(deps).catch(() => {});
+  if (!shown) return runQuestion(input, deps, startedAt, transcript, first);
 
   const requestTurn = deps.state()?.requestTurn ?? null;
   const call = callDigestOf(deps, tool, input.tool_input);
   const n = await deps.update((s) => {
-    s.requests = s.requests.filter((r) => !deps.alive || deps.alive(r.pid));
+    s.requests = s.requests.filter((r) => r.ask || !deps.alive || deps.alive(r.pid));
     s.marks += 1;
     s.requests.push({ n: s.marks, pid: deps.pid, toolUseId: null, call, accepted: false });
     return s.marks;
@@ -1482,6 +1653,8 @@ async function runRequest(input, deps, startedAt, transcript) {
   if (shown.toolInput !== null) body.toolInput = shown.toolInput;
   if (shown.inputTooLong) body.inputTooLong = true;
   if (grant) body.sessionGrant = grant.json;
+  // Claude Code does not draw a background agent's prompt while this hook waits (walked), so the card must say so.
+  if (fromAgent(input)) body.fromAgent = true;
   const out = await askOwner(io, {
     key: deps.randomKey(),
     body,
@@ -1489,7 +1662,10 @@ async function runRequest(input, deps, startedAt, transcript) {
     deadline: startedAt + REQUEST_TIMEOUT_S * 1000 - REQUEST_STOP_EARLY_MS,
   });
   if (out.kind !== "decision") {
-    await drop();
+    await deps.update((s) => {
+      s.requests = s.requests.filter((r) => r.n !== n);
+      if (out.kind === "ended" && out.why === "released") s.released = [...(s.released ?? []), { key: out.key, toolUseId, call }].slice(-MAX_REQUEST_MARKS);
+    });
     return null;
   }
 
@@ -1517,6 +1693,648 @@ async function runRequest(input, deps, startedAt, transcript) {
   trace(answer.state === "allowed" ? "decided-allow" : "decided-deny", answer.scope === "session" ? "session" : "once");
   if (answer.state === "denied") return denyOutput(answer.note);
   return allowOutput(answer.scope === "session" && grant ? grant.apply : null);
+}
+
+/** The turn's last message as a field, or no field: nothing to say, or `PASSERJACK_SHARE_LAST_MESSAGE` is exactly `0`. */
+function lastMessageOf(input, env) {
+  const text = input.last_assistant_message;
+  return env.PASSERJACK_SHARE_LAST_MESSAGE !== "0" && typeof text === "string" && text.trim() ? { lastMessage: clipText(text) } : {};
+}
+
+/**
+ * THE TURN'S WORDS (`turn_ended`, 0.6.0; section 5.6 of
+ * `docs/plans/2026-12-03-agents-like-being-there/index.html`). The state word
+ * closes nothing on the server, so it goes at each turn end. One retry on a
+ * status that a later try can fix. An older server answers 400, and that is
+ * not tried again. Each drop has a trace word, so a live check can count them.
+ */
+async function postTurnEnded(deps, link, words, background) {
+  const trace = deps.trace ?? (() => {});
+  const post = async () => {
+    const { status } = await deps.request(link, { state: "turn_ended", ...words, background });
+    trace("turn-ended", status);
+    return status;
+  };
+  let status = await post();
+  if (transientStatus(status)) {
+    await deps.sleep(TURN_ENDED_RETRY_MS);
+    status = await post();
+  }
+  if (status < 200 || status >= 300) trace("turn-ended-dropped");
+}
+
+/**
+ * A RELEASED PROMPT (the owner pressed "Show it in Claude Code") has no process
+ * any more: its hook had to leave, so that Claude Code draws the dialog. Its
+ * call's end says that the dialog got its answer, and this posts it, so the
+ * page stops saying that the session asks. Without it the row stays open for
+ * as long as the agents of the session work (walked, 2026-12-03). One exact
+ * row: `working` would close the prompt of each other agent too. `calls`: the
+ * calls that ended, by id, else by name and input; null is each of them (a Stop
+ * with no live agent). One try: the next `idle` or `working` says it too.
+ */
+async function releasedAnswered(deps, calls) {
+  if (!deps.state()?.released?.length) return;
+  const ended = await deps.update((s) => {
+    const out = [];
+    const take = (found) => {
+      if (!found) return;
+      s.released = s.released.filter((r) => r !== found);
+      out.push(found.key);
+    };
+    if (calls === null) for (const r of [...s.released]) take(r);
+    else for (const { id, call } of calls) take(s.released.find((r) => id && r.toolUseId === id) ?? s.released.find((r) => !r.toolUseId && call && r.call === call));
+    return out;
+  });
+  const link = ended?.length ? deps.link() : null;
+  for (const key of link ? ended : []) deps.trace?.("close-released", await deps.action(link, key, { action: "close", by: "terminal" }, { timeoutMs: CLOSE_TIMEOUT_MS }));
+}
+
+/** Did a background agent or a subagent ask? Its PermissionRequest carries `agent_id` (walked, 8 of 8). */
+function fromAgent(input) {
+  return typeof input.agent_id === "string" && input.agent_id !== "";
+}
+
+// ---------------------------------------------------------------------------
+// A QUESTION OF CLAUDE CODE (`AskUserQuestion`, 0.6.0; section 5.2 of
+// `docs/plans/2026-12-03-agents-like-being-there/index.html`). Five processes
+// touch one question, and the hooks' state says which one posts its close:
+//   pretool   PreToolUse: the call's id and digest (PermissionRequest has no id).
+//   request   PermissionRequest: the row, the wait, the print.
+//   tool      PostToolUse: what Claude Code reports.
+//   batch     PostToolBatch: a question call that ended with no PostToolUse.
+//   the flush, in each hook: what a process that is gone could not post.
+// ONE OWNER AT A TIME, by one write under the state's lock. Until `handed` is
+// in the entry, the request hook posts the close, and each other process only
+// writes an outcome. From `handed` on, the process that sees the call's end
+// posts it. The request hook writes `handed` only when there is no outcome, so
+// an answer is never printed over an answer in Claude Code and then called
+// "used". The door is idempotent, so a double post changes nothing.
+
+/** A question's entry whose end no process saw yet. */
+function openQuestion(r) {
+  return Boolean(r.ask && !r.outcome && !r.posted);
+}
+
+function structured(word) {
+  return STRUCTURED_OUTCOMES.includes(word);
+}
+
+/** The id of a tool call in the shape that the hooks' state keeps, or null. */
+function callId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null;
+}
+
+/** Take a question's entry out of the state, with its call. */
+function dropQuestion(s, n) {
+  const entry = s.requests.find((r) => r.n === n);
+  s.requests = s.requests.filter((r) => r.n !== n);
+  s.calls = (s.calls ?? []).filter((c) => c.n !== n && c.id !== entry?.toolUseId);
+}
+
+/**
+ * Change the hooks' state with the question entries tidied first: each write
+ * of a question's hook takes out what has no reader any more.
+ *   - A close with a weak word stays `POSTED_KEPT_MS`, for a later proof. One
+ *     with a `gone` word stays to the next typed prompt: its dialog can still be
+ *     open, and the answer in Claude Code then resolves the row.
+ *   - A printed answer that Claude Code never reported goes after the same time:
+ *     the server's sweep then says so.
+ *   - An outcome that no post could bring goes after `UNPOSTED_KEPT_MS`.
+ */
+function updateQuestions(deps, fn, options) {
+  return deps.update((s) => {
+    const now = deps.now();
+    for (const r of [...s.requests]) {
+      if (!r.ask) continue;
+      const old = r.posted
+        ? OUTCOME_BY[r.posted.word] !== "gone" && now - r.posted.at > POSTED_KEPT_MS
+        : r.outcome
+          ? now - r.outcome.at > UNPOSTED_KEPT_MS
+          : r.handed && now - r.handed.at > POSTED_KEPT_MS;
+      if (old) dropQuestion(s, r.n);
+    }
+    return fn(s, now);
+  }, options);
+}
+
+/**
+ * A typed prompt, a session start that is not a compaction, or a Stop with no
+ * live background agent: no prompt of the session is up. A permission prompt's
+ * entry goes, and its hook reads that as an answer at the terminal. A
+ * QUESTION's entry stays, because its hook has a better word to say: it gets
+ * `unseen` when nobody wrote an outcome. One that was printed stays with its
+ * reader, the PostToolUse.
+ */
+function endRequests(s, deps) {
+  s.requests = s.requests.filter((r) => r.ask && !(r.posted && OUTCOME_BY[r.posted.word] === "gone"));
+  for (const r of s.requests) {
+    if (openQuestion(r) && !r.handed) r.outcome = { word: "unseen", picks: null, at: deps.now() };
+  }
+  s.calls = (s.calls ?? []).filter((c) => c.n !== null);
+}
+
+/**
+ * The entry of a finished question call: by its id, else the oldest one with
+ * its digest, no id and no proof yet. An entry with another id is never taken,
+ * so an answer to one question never closes the card of another.
+ */
+function questionOf(s, id, call) {
+  const asks = (s?.requests ?? []).filter((r) => r.ask);
+  const own = id ? asks.find((r) => r.toolUseId === id) : null;
+  return own ?? asks.find((r) => !r.toolUseId && call && r.call === call && !structured(r.outcome?.word)) ?? null;
+}
+
+/** `PreToolUse` of a question: the one event that gives its `tool_use_id` while the dialog is up. */
+async function questionCalled(input, deps, startedAt) {
+  const id = callId(input.tool_use_id);
+  const call = input.tool_name === ASK_TOOL && id ? callDigestOf(deps, ASK_TOOL, input.tool_input) : null;
+  // No watcher: the request hook takes no part, so nobody would read the call.
+  if (!call || !deps.link()) return;
+  const kept = await updateQuestions(deps, (s) => {
+    const calls = (s.calls ??= []);
+    if (calls.some((c) => c.id === id)) return true;
+    if (calls.length >= MAX_REQUEST_MARKS) return false;
+    calls.push({ id, call, at: startedAt, n: null });
+    return true;
+  });
+  // The request hook then has the transcript's id, or the digest alone.
+  if (kept === false) deps.trace?.("calls-full");
+}
+
+/**
+ * Give entry `n` the id of its call: the oldest call with ITS digest that no
+ * entry holds and that did not end (`ended(id)`). It never takes a call with
+ * another digest.
+ */
+function claimCall(s, n, ended) {
+  const mine = s.requests.find((r) => r.n === n);
+  if (!mine || mine.toolUseId || !mine.call) return;
+  const free = (s.calls ?? []).find((c) => c.n === null && c.call === mine.call && !s.requests.some((r) => r.toolUseId === c.id) && !ended(c.id));
+  if (!free) return;
+  free.n = n;
+  mine.toolUseId = free.id;
+}
+
+/**
+ * Post the close of one question entry, and settle the entry by the answer. A
+ * close with no answer leaves the outcome in the state, and the next hook posts
+ * it (the flush). After a weak word the entry stays (`posted`). When a
+ * PostToolUse wrote its proof while the weak word was on its way, that goes
+ * next: its process left the post to this one.
+ *
+ * @returns {Promise<boolean>} The server has the outcome.
+ */
+async function closeQuestion(deps, link, entry, { timeoutMs = CLOSE_TIMEOUT_MS, retry = true, lock = undefined } = {}) {
+  const trace = deps.trace ?? (() => {});
+  const post = async ({ key, outcome, handed }) => {
+    const status = Number(await deps.action(link, key, askClose(outcome, handed?.decisionId ?? null), { timeoutMs })) || 0;
+    trace(`close-${outcome.word}`, status);
+    return status;
+  };
+  let next = entry;
+  while (next) {
+    const sent = next;
+    let status = await post(sent);
+    if (retry && status !== 0 && transientStatus(status)) {
+      await deps.sleep(CLOSE_RETRY_MS);
+      status = await post(sent);
+    }
+    if (transientStatus(status)) return false;
+    const { word } = sent.outcome;
+    next = await updateQuestions(
+      deps,
+      (s, now) => {
+        const mine = s.requests.find((r) => r.n === sent.n);
+        if (!mine) return null;
+        if (!structured(word) && structured(mine.outcome?.word)) return structuredClone(mine);
+        if (WEAK_OUTCOMES.includes(word) || OUTCOME_BY[word] === "gone") mine.posted = { word, at: now };
+        else dropQuestion(s, sent.n);
+        return null;
+      },
+      lock,
+    );
+  }
+  return true;
+}
+
+/**
+ * THE FLUSH: post what a question's entry holds when the process that owned
+ * its close is gone. An entry with no outcome gets `unseen`. One whose answer
+ * was printed waits for its PostToolUse. An entry with no key has no row.
+ * `minAge` leaves an outcome alone that its own process can still be posting.
+ * One try for each, side by side: a typed prompt waits for this.
+ */
+async function flushQuestions(deps, minAge = 0) {
+  if (!deps.state()?.requests?.some((r) => r.ask)) return;
+  const due = await updateQuestions(deps, (s, now) => {
+    const out = [];
+    for (const r of s.requests.filter((q) => q.ask && !q.posted && !(deps.alive && deps.alive(q.pid)))) {
+      if (!r.outcome && r.handed) continue;
+      r.outcome ??= { word: "unseen", picks: null, at: now - minAge };
+      if (!r.key) dropQuestion(s, r.n);
+      else if (now - r.outcome.at >= minAge) out.push(structuredClone(r));
+    }
+    return out;
+  });
+  const link = due?.length ? deps.link() : null;
+  if (!link) return;
+  await Promise.all(due.map((entry) => closeQuestion(deps, link, entry, { retry: false })));
+}
+
+/** The first answer that a version of Claude Code refused turns the answers off for it, unless the version was walked. */
+async function answersRefused(deps) {
+  const version = deps.claudeSession?.()?.version ?? null;
+  if (!version || claudeWalked(version) || !deps.addAnswersOff) return;
+  deps.trace?.("answers-off", await deps.addAnswersOff(version));
+}
+
+/**
+ * PostToolUse OF A QUESTION. It writes the outcome into the entry under the
+ * lock, always, and first: PostToolBatch comes 10 to 100 ms later and must see
+ * it. It posts by itself when the answer was printed, when a weak word went
+ * already, or when the request hook is gone. Else the request hook posts it at
+ * its next tick. A twin closes at its PostToolBatch only.
+ *
+ * @returns {Promise<boolean>} This call has a question entry.
+ */
+async function questionReported(input, deps) {
+  // A PostToolUseFailure has no answer: PostToolBatch closes that call.
+  if (!Object.hasOwn(input, "tool_response")) return false;
+  const id = callId(input.tool_use_id);
+  const call = callDigestOf(deps, ASK_TOOL, input.tool_input);
+  const found = await updateQuestions(deps, (s, now) => {
+    s.calls = (s.calls ?? []).filter((c) => c.id !== id);
+    const entry = questionOf(s, id, call);
+    if (!entry) return null;
+    if (entry.twin || structured(entry.outcome?.word)) return {};
+    const outcome = { ...reportedOutcome({ toolInput: input.tool_input, response: input.tool_response, handed: entry.handed ?? null, sha256: deps.digest }), at: now };
+    // After a weak close, only a proof goes.
+    if (entry.posted && !structured(outcome.word)) return {};
+    entry.toolUseId ??= id;
+    entry.outcome = outcome;
+    const mine = entry.handed || entry.posted || (deps.alive && !deps.alive(entry.pid));
+    return mine && entry.key ? { post: structuredClone(entry) } : {};
+  });
+  if (!found) return false;
+  const link = found.post ? deps.link() : null;
+  if (link) await closeQuestion(deps, link, found.post);
+  if (found.post?.outcome.word === "rejected") await answersRefused(deps);
+  return true;
+}
+
+/**
+ * PostToolBatch: a question call of the batch whose entry has no outcome ended
+ * with no PostToolUse. That is "Chat about this" or another hook's deny, and
+ * after a print it is a refusal of the printed answer. Its own payload cannot
+ * say which calls were answered (`tool_response` is prose, also for an answer),
+ * so it first waits for the outcome that PostToolUse writes. `rejected` waits
+ * longer, because nothing replaces it.
+ *
+ * TWINS: two equal questions of one message were open at the same time, and no
+ * event says which dialog a hook belongs to. Both close here, when the batch
+ * lists both calls, as `unseen`.
+ */
+async function questionBatch(input, deps) {
+  const asks = (Array.isArray(input.tool_calls) ? input.tool_calls : [])
+    .filter((c) => c?.tool_name === ASK_TOOL)
+    .map((c) => ({ id: callId(c.tool_use_id), call: callDigestOf(deps, ASK_TOOL, c.tool_input) }));
+  if (asks.length) {
+    const entryOf = ({ id, call }) => questionOf(deps.state(), id, call);
+    await outcomeWithin(deps, BATCH_SETTLE_MS, () => asks.every((ask) => {
+      const entry = entryOf(ask);
+      return !entry || entry.twin || entry.outcome || entry.posted;
+    }));
+    const due = await updateQuestions(deps, (s, now) => {
+      const ended = [];
+      const end = (entry, word) => {
+        entry.outcome = { word, picks: null, at: now };
+        // The request hook posts it at its next tick, unless it printed or is gone.
+        if (entry.key && (entry.handed || (deps.alive && !deps.alive(entry.pid)))) ended.push(structuredClone(entry));
+      };
+      for (const { id, call } of asks) {
+        s.calls = (s.calls ?? []).filter((c) => c.id !== id);
+        const entry = questionOf(s, id, call);
+        if (entry && !entry.twin && openQuestion(entry)) end(entry, entry.handed ? "rejected" : "no-answer");
+      }
+      for (const twin of s.requests.filter((r) => r.twin && openQuestion(r))) {
+        if (asks.filter((ask) => ask.call === twin.call).length > 1) end(twin, "unseen");
+      }
+      return ended;
+    });
+    const link = due?.length ? deps.link() : null;
+    for (const entry of link ? due : []) {
+      const refused = entry.outcome.word === "rejected";
+      const now = () => deps.state()?.requests?.find((r) => r.n === entry.n);
+      if (refused && (await outcomeWithin(deps, REJECTED_WAIT_MS, () => now()?.outcome?.word !== "rejected"))) continue;
+      await closeQuestion(deps, link, entry);
+      if (refused) await answersRefused(deps);
+    }
+  }
+  await flushQuestions(deps, FLUSH_AFTER_MS);
+}
+
+/** Wait until `done()` says so, at most `ms`. Answers whether it did. */
+async function outcomeWithin(deps, ms, done) {
+  for (let left = ms; !done(); left -= OUTCOME_STEP_MS) {
+    if (left <= 0) return false;
+    await deps.sleep(OUTCOME_STEP_MS);
+  }
+  return true;
+}
+
+/** What each sign says when the entry holds no outcome. Any other sign is `unseen`. */
+const SIGN_OUTCOMES = Object.freeze({
+  "claude-gone": "ended",
+  [LINK_GONE]: "lost",
+  deadline: "lost",
+  "not-accepted": "lost",
+  unreachable: "lost",
+  "not-sent": "not-sent",
+  "shows-nowhere": "released",
+});
+
+/**
+ * THE REQUEST HOOK OF A QUESTION. `runRequest` did the gates that a permission
+ * prompt has. In order:
+ *   1. An entry in the hooks' state at once, and the id of its call when
+ *      PreToolUse's hook wrote it already. Else the signs take it at a later
+ *      tick, from there or from the transcript. Two open entries with one
+ *      digest are twins.
+ *   2. The settle: an answer inside 2 s never reaches the page.
+ *   3. The row (`askOwner`), with the input (`PASSERJACK_SHARE_QUESTIONS=0`
+ *      sends none) and the hook's own reason to take no answer. A server that
+ *      answers no `ask` is an old one: the row closes as `gone`, and the dialog
+ *      decides. CLAUDE CODE DOES NOT DRAW A BACKGROUND AGENT'S PROMPT WHILE
+ *      THIS HOOK WAITS (walked for Bash). So a background agent's question that
+ *      the server does not take an answer for would show nowhere: the hook lets
+ *      go of it at once, as `released`.
+ *   4. The wait, as for a prompt. A background agent's question is also let go
+ *      of, as `lost`, when no poll was answered for `PERMISSION_SWEEP_AFTER_MS`:
+ *      the page cannot show it then, and Claude Code still does not. The signs never close a question by
+ *      themselves: they say that it ended, and the entry says how (`finish`).
+ *   5. The answer: the signs and D8 again, then the check before the print
+ *      (`ownerAnswer`), then `handed` under the lock when the entry holds no
+ *      outcome, then the print. From there the hook of PostToolUse posts.
+ *   6. SIGTERM (Esc, and each session end): `stopped` below.
+ * Each failure prints nothing and leaves the dialog to the person.
+ */
+async function runQuestion(input, deps, startedAt, transcript, first) {
+  const trace = deps.trace ?? (() => {});
+  const alive = () => !deps.claudeAlive || deps.claudeAlive();
+  const call = callDigestOf(deps, ASK_TOOL, input.tool_input);
+  if (!call) {
+    trace("no-digest");
+    return null;
+  }
+  const session = deps.claudeSession?.() ?? null;
+  const shared = deps.env.PASSERJACK_SHARE_QUESTIONS !== "0";
+  const tail = () => (transcript ? deps.tail(transcript) : "");
+  const requestTurn = deps.state()?.requestTurn ?? null;
+  const ended = (id) => hasToolResult(tail(), id);
+
+  const n = await updateQuestions(deps, (s) => {
+    s.requests = s.requests.filter((r) => r.ask || !deps.alive || deps.alive(r.pid));
+    if (s.requests.length >= MAX_REQUEST_MARKS) return null;
+    s.marks += 1;
+    s.requests.push({
+      n: s.marks, pid: deps.pid, toolUseId: null, call, accepted: false,
+      ask: true, key: null, twin: false, handed: null, outcome: null, posted: null,
+    });
+    // An entry whose hook is gone is not an open dialog: the flush says `unseen` for it.
+    const same = s.requests.filter((r) => openQuestion(r) && r.call === call && (r.handed || !deps.alive || deps.alive(r.pid)));
+    if (same.length > 1) for (const r of same) r.twin = true;
+    claimCall(s, s.marks, ended);
+    return s.marks;
+  });
+  // No hooks' state (or a full one): the end of the question could not be read, so take no part.
+  if (n === null) {
+    trace("no-state");
+    return null;
+  }
+  const mine = () => deps.state()?.requests?.find((r) => r.n === n) ?? null;
+  const drop = () => deps.update((s) => dropQuestion(s, n));
+  const change = (fn) =>
+    updateQuestions(deps, (s, now) => {
+      const entry = s.requests.find((r) => r.n === n);
+      return entry ? fn(entry, now) : null;
+    });
+
+  /** The key of the row that this hook asked for, from the first try on: the server can hold it with its answer lost. */
+  let rowKey = null;
+  let finished = false;
+  /** @type {Promise<boolean> | null} */
+  let stopping = null;
+
+  /**
+   * SIGTERM. Claude Code sends it at Esc and at each session end, also to a hook
+   * whose question was answered, and kills the process 1.4 s later. It says
+   * `dismissed` or `ended` only when nothing else says how the question ended.
+   * The state goes first, so a later hook can post what this one could not.
+   * Answers false when the answer is handed out: the process must print.
+   */
+  const stopped = async () => {
+    const lock = { waitMs: STOP_LOCK_MS };
+    const word = !session ? "unseen" : deps.claudeSession() ? "dismissed" : "ended";
+    const text = tail();
+    const held = await updateQuestions(
+      deps,
+      (s, now) => {
+        const entry = s.requests.find((r) => r.n === n);
+        if (!entry || entry.handed) return { handed: Boolean(entry?.handed) };
+        entry.key ??= rowKey;
+        // Its PostToolUse ran: that hook is writing what happened.
+        if (!entry.outcome && !entry.twin && hasToolResult(text, entry.toolUseId)) return { wait: true };
+        entry.outcome ??= { word, picks: null, at: now };
+        return { entry: structuredClone(entry) };
+      },
+      lock,
+    );
+    if (held?.handed) return false;
+    if (held?.wait) await outcomeWithin(deps, STOP_GRACE_MS, () => Boolean(mine()?.outcome));
+    const known = held?.entry ?? (held?.wait ? mine() : null);
+    const entry = known?.outcome ? known : held ? null : { n, key: rowKey, handed: null, outcome: { word, picks: null, at: deps.now() } };
+    trace("stopped", entry?.outcome.word ?? "answered");
+    if (!entry || entry.posted) return true;
+    if (entry.key) await closeQuestion(deps, first, entry, { timeoutMs: STOP_POST_MS, retry: false, lock });
+    else await deps.update((s) => dropQuestion(s, n), lock);
+    return true;
+  };
+  deps.onStop?.(() => (stopping ??= stopped()));
+
+  /**
+   * End the question on the server: with the outcome of the entry, else with
+   * what the sign says. `answered`: the poll handed an answer out, and it is
+   * not printed.
+   */
+  const finish = async (key, sign, answered = false) => {
+    if (stopping) return;
+    finished = true;
+    if (sign === "old-server") {
+      trace("close-gone", await deps.action(first, key, { action: "close", by: "gone" }, { timeoutMs: CLOSE_TIMEOUT_MS }));
+      await drop();
+      return;
+    }
+    // The transcript can hold the result before its PostToolUse hook wrote the outcome.
+    if (sign === "result") await outcomeWithin(deps, RESULT_GRACE_MS, () => Boolean(stopping || mine()?.outcome));
+    const word = SIGN_OUTCOMES[sign] ?? "unseen";
+    const entry = await change((e, now) => {
+      if (stopping) return null;
+      e.key = key;
+      e.outcome ??= { word, picks: null, at: now };
+      if (answered) e.outcome.word = notUsedOutcome(e.outcome.word);
+      return structuredClone(e);
+    });
+    if (stopping) return;
+    await closeQuestion(deps, first, entry ?? { n, key, handed: null, outcome: { word, picks: null, at: deps.now() } });
+  };
+
+  let seen = "";
+  const signs = () => {
+    const s = deps.state();
+    const entry = s?.requests?.find((r) => r.n === n);
+    // What ended it comes before each sign that it ended.
+    if (entry?.outcome) return "outcome";
+    if (!alive()) return "claude-gone";
+    const now = deps.link();
+    if (!now || now.sessionId !== first.sessionId) return LINK_GONE;
+    if (!s) return null;
+    if (requestTurn !== null && (s.requestTurn ?? 0) !== requestTurn) return "turn";
+    if (!entry) return "cleared";
+    if (!entry.toolUseId && (s.calls ?? []).some((c) => c.n === null && c.call === call)) void deps.update((st) => claimCall(st, n, ended));
+    if (transcript) {
+      const read = `${deps.size(transcript)} ${entry.toolUseId}`;
+      if (read !== seen) {
+        seen = read;
+        const text = tail();
+        if (!entry.toolUseId) {
+          const found = pendingCallFor(text, ASK_TOOL, input.tool_input);
+          if (found) void change((e) => void (e.toolUseId ??= found));
+        } else if (!entry.twin && hasToolResult(text, entry.toolUseId)) return "result";
+      }
+    }
+    return null;
+  };
+
+  // A sleep that a sign ends: until this hook leaves, the terminal says that PermissionRequest hooks run.
+  const nap = async (ms) => {
+    for (let left = ms; left > 0 && !stopping && !signs(); left -= SIGN_TICK_MS) await deps.sleep(Math.min(left, SIGN_TICK_MS));
+  };
+
+  await deps.sleep(REQUEST_SETTLE_MS);
+  const settled = signs();
+  if (settled || stopping) {
+    trace("answered-in-settle", settled ?? "stopped");
+    if (stopping) await stopping;
+    else await drop();
+    return null;
+  }
+
+  const version = deps.claudeSession?.()?.version ?? session?.version ?? null;
+  const readOnly = !shared ? "not-shared" : claudeAnswers(version, deps.answersOff?.() ?? []) ? null : "version";
+  if (readOnly) trace("read-only", readOnly);
+  const shown = shared ? askInput(input.tool_input) : { toolInput: null, inputTooLong: false };
+  const body = { state: "waiting_permission", tool: ASK_TOOL, ask: ASK_PROTOCOL };
+  if (shown.toolInput !== null) body.toolInput = shown.toolInput;
+  if (shown.inputTooLong) body.inputTooLong = true;
+  if (readOnly) body.readOnly = readOnly;
+  if (fromAgent(input)) body.fromAgent = true;
+
+  let answerable = false;
+  const out = await askOwner(
+    {
+      now: deps.now,
+      sleep: nap,
+      trace,
+      request: (post) => {
+        rowKey = post.requestKey;
+        return deps.request(first, post);
+      },
+      poll: (key, waitS) => deps.poll(first, key, signs, waitS, null),
+      action: (key, post) => deps.action(first, key, post),
+      signs,
+      // A question starts no child process, so a child says nothing about it (section 5.8).
+      mayPush: async () => true,
+      closeBy: (sign) => ([LINK_GONE, "old-server", "shows-nowhere", "unreachable"].includes(sign) ? "gone" : "terminal"),
+      // The key goes into the state now: from here, another process can have to close the row.
+      accepted: (key) =>
+        change((e) => {
+          e.accepted = true;
+          e.key = key;
+        }),
+      refuses: (answer) => {
+        const ask = isRecord(answer) && isRecord(answer.ask) ? answer.ask : null;
+        answerable = ask?.answerable === true;
+        if (!ask) return "old-server";
+        return body.fromAgent && !answerable ? "shows-nowhere" : null;
+      },
+      finish,
+      randomKey: deps.randomKey,
+    },
+    {
+      key: deps.randomKey(),
+      body,
+      startedAt,
+      deadline: startedAt + REQUEST_TIMEOUT_S * 1000 - REQUEST_STOP_EARLY_MS,
+      ...(body.fromAgent ? { letGoAfterMs: PERMISSION_SWEEP_AFTER_MS } : {}),
+    },
+  );
+
+  const decision = async () => {
+    if (stopping) return null;
+    if (out.kind !== "decision") {
+      if (finished) return null;
+      // The server closed the row, and its dialog can still be up: a PostToolUse then brings what happened.
+      const word = out.kind === "ended" ? { closed: "unseen", unknown: "unseen", released: "lost" }[out.why] : null;
+      const late = word
+        ? await change((e, now) => {
+            if (!e.outcome) e.posted = { word, at: now };
+            return Boolean(e.outcome);
+          })
+        : await drop();
+      if (late) await finish(out.key, "outcome");
+      return null;
+    }
+    const sign = signs();
+    if (sign) {
+      trace("answered-before-print", sign);
+      await finish(out.key, sign, true);
+      return null;
+    }
+    const link = deps.link();
+    const refuse = async (why) => {
+      trace(why);
+      await finish(out.key, "not-sent", true);
+      return null;
+    };
+    if (!link || link.sessionId !== first.sessionId || !deps.remote(link)) return refuse("no-remote-at-answer");
+    if (out.answer.state === "denied") {
+      await drop();
+      trace("decided-deny", "once");
+      return denyOutput(out.answer.note);
+    }
+    const answer = answerable && shown.toolInput !== null ? ownerAnswer({ toolInput: input.tool_input, posted: shown.toolInput, answer: out.answer, sha256: deps.digest }) : null;
+    if (!answer) return refuse("bad-answer");
+    const handed = await change((e, now) => {
+      if (e.outcome || stopping) return false;
+      e.key = out.key;
+      e.handed = { decisionId: answer.decisionId, hash: answer.hash, at: now };
+      return true;
+    });
+    if (stopping && !handed) return null;
+    if (handed === false) {
+      trace("answered-before-print", "outcome");
+      await finish(out.key, "outcome", true);
+      return null;
+    }
+    // The state could not be written, so no process could say what Claude Code did with the answer.
+    if (!handed) return refuse("no-state-at-answer");
+    trace("decided-answer");
+    return answerOutput(answer.updatedInput);
+  };
+  const printed = await decision();
+  if (stopping) await stopping;
+  return printed;
 }
 
 /**

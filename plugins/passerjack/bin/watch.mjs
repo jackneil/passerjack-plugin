@@ -160,7 +160,7 @@ import {
   sessionIdFrom,
 } from "./watch-core.mjs";
 
-const VERSION = "0.5.3";
+const VERSION = "0.6.0";
 
 /**
  * Where this watcher tells the plugin's hooks which session it holds

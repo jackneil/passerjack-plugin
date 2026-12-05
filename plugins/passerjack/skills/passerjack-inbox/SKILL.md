@@ -101,6 +101,32 @@ PasserJack server does not know `push`, `itemId` or `partName`: when you sent
 `itemId` and the answer's `entry` has no `item`, send news that cannot wait
 again as `question: true`.
 
+## When you need a secret (a token, a password, a private key)
+
+Never ask for a secret in a plain question, and never ask the user to type one
+in the conversation: what they type there is stored as plain text.
+
+1. Ask with `message_user`: your `sessionId`, `secret: true`, and in `text` what
+   the secret is and what you use it for. Send no `itemId`, `partName` or
+   `push`. Ask for one secret at a time: a newer request closes the older one.
+2. Stop and wait. The user's browser encrypts the secret and puts it in their
+   Vault. The answer is a `fromOwner: true` message with the id of the new card,
+   or a No. Take a No as the end of it, and do not ask again in other words.
+3. Read the card with `get_item` and that id. It answers only while the user has
+   the Vault open for agents. `Not found` means that it is closed: ask the user to
+   open it, and wait.
+4. Use the secret where you need it. Never repeat it in a message, a status, a
+   card, a file of the repository, a commit or a log.
+
+`secret: true` needs a key with the `write` and `secrets` scopes. The sign-in of
+this plugin does not have them, so the call uses the key of the user's
+`passerjack` MCP server. When the answer says that the key cannot ask, tell the
+user which scopes it needs, and stop. An older PasserJack server does not know
+`secret`: when the answer's `entry` has no `secret`, the request is a plain
+question. Tell the user at once not to type the secret there.
+
+## A message about a card
+
 When the message is about a card on the user's board, add the card's `itemId`
 (the id that `create_item`, `list_items` or `get_item` gave you), and
 `partName` to open one part of it (never `body`). The message shows an "Open

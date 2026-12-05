@@ -31,12 +31,14 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { MAX_ASK_QUESTIONS, OUTCOME_BY } from "./ask-core.mjs";
 import { credentialsPath, removeJsonIfOwned, withLock, writeJsonAtomic } from "./credentials.mjs";
-import { TOOL_RE } from "./hook-core.mjs";
+import { MAX_REQUEST_MARKS, TOOL_RE } from "./hook-core.mjs";
 import { claudeKey } from "./watch-core.mjs";
 
-export { claudeKey };
+export { claudeKey, MAX_REQUEST_MARKS };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A remote-answer mark: a sha256 in hex (`remoteMark`). */
@@ -258,8 +260,29 @@ export function processAlive(pid) {
  *     entries can be
  *     open at once, one per prompt, so one prompt never closes another's
  *     row. An entry of a hook that no longer runs is dropped at the next
- *     request hook's write. The request key itself is never here: it stays in
- *     the hook's memory.
+ *     request hook's write. The request key of a permission prompt is never
+ *     here: it stays in the hook's memory.
+ *   - A QUESTION's entry (0.6.0, `ask: true`, `AskUserQuestion`) has more
+ *     fields, because another process can have to close its row: the request
+ *     hook printed the answer and left, or SIGTERM stopped it. `key` is the
+ *     request key, from the server's accept. It names one request of one
+ *     session and needs the bearer, and the file is 0600, beside the sign-in
+ *     that can read more. `twin` says that two open questions have one digest.
+ *     `handed` (`decisionId`, the digest of the printed answers, the time) is
+ *     written before the print: from then on, the process that sees the end of
+ *     the call posts the close. `outcome` (`word`, `picks`, `at`) is what ended
+ *     the question. `posted` (`word`, `at`) is a close with a word that a later
+ *     proof can replace. `picks` are option numbers, and `own: true` says only
+ *     that own words were given. NO TEXT: no question, no label, no answer.
+ *   - `calls` (0.6.0): the open question calls that PreToolUse saw,
+ *     `{ id, call, at, n }`. PermissionRequest has no `tool_use_id`, so the
+ *     request hook with the same digest takes one (`n` is its entry). One goes
+ *     with its entry, at the end of its call, and at a typed prompt.
+ *   - `released` (0.6.0): the prompts that the owner sent back to the computer
+ *     ("Show it in Claude Code"), `{ key, toolUseId, call }`. The request row is
+ *     closed on the server, so `key` can only say that the dialog got its
+ *     answer. One goes at the end of its call, at a Stop with no live agent and
+ *     at a typed prompt.
  */
 export function hookStatePath(dir, key) {
   return path.join(dir, `${key}.hooks.json`);
@@ -267,9 +290,14 @@ export function hookStatePath(dir, key) {
 
 /**
  * @typedef {{ n: number, at: number, tool: string | null, toolUseId: string | null, posted: boolean }} PermissionMark
- * @typedef {{ n: number, pid: number, toolUseId: string | null, call: string | null, accepted: boolean }} RequestMark
+ * @typedef {{ o: number[], own: boolean }[]} ReportedPicks
+ * @typedef {{ word: string, picks: ReportedPicks | null, at: number }} QuestionOutcome
+ * @typedef {{ ask: true, key: string | null, twin: boolean, handed: { decisionId: string, hash: string, at: number } | null, outcome: QuestionOutcome | null, posted: { word: string, at: number } | null }} QuestionFields
+ * @typedef {{ n: number, pid: number, toolUseId: string | null, call: string | null, accepted: boolean } & Partial<QuestionFields>} RequestMark
+ * @typedef {{ id: string, call: string, at: number, n: number | null }} CallMark
  * @typedef {{ pid: number, n: number }} ShellClaim
- * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[] }} HookState
+ * @typedef {{ key: string, toolUseId: string | null, call: string | null }} ReleasedMark
+ * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[] }} HookState
  */
 
 /**
@@ -278,23 +306,66 @@ export function hookStatePath(dir, key) {
  * @returns {HookState}
  */
 export function newHookState() {
-  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [] };
+  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [] };
 }
 
 /**
- * The most request entries a state keeps. Each one is a RUNNING hook process
- * (one per open permission prompt), and a dead hook's entry is dropped at
- * the next write, so a real session holds a few. The bound is for a file
- * that was crafted or damaged: the read refuses a file over
- * `HOOK_STATE_MAX_CHARS`, and that would reset the turn counter too.
+ * The longest hooks' state file that is read. A file over it reads as a NEW
+ * state, which resets the turn counter and loses each entry, so the bound must
+ * hold the fullest state that the hooks write: `MAX_REQUEST_MARKS` question
+ * entries with each field at its longest, and as many calls, claims and
+ * released prompts, are under 60,000 characters (pinned by the hooks test). It was 16,384 until
+ * 0.6.0, when an entry had no question fields.
  */
-export const MAX_REQUEST_MARKS = 32;
-/** The longest hooks' state file that is read; `MAX_REQUEST_MARKS` entries fit in it with room to spare. */
-const HOOK_STATE_MAX_CHARS = 16_384;
+export const HOOK_STATE_MAX_CHARS = 65_536;
+/** The most option numbers of one pick that the state keeps (Claude Code's own schema has four options). */
+const MAX_PICKED_OPTIONS = 32;
 
 const TOOL_USE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 /** A call digest: a lowercase sha256 in hex. */
 const CALL_DIGEST_RE = /^[0-9a-f]{64}$/;
+
+/** The picks of an outcome, or null when one of them is not a pick. */
+function parsePicks(raw) {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_ASK_QUESTIONS) return null;
+  const picks = raw.map((pick) =>
+    pick &&
+    typeof pick.own === "boolean" &&
+    Array.isArray(pick.o) &&
+    pick.o.length <= MAX_PICKED_OPTIONS &&
+    pick.o.every((n) => Number.isSafeInteger(n) && n >= 0 && n < 100_000)
+      ? { o: [...pick.o], own: pick.own }
+      : null,
+  );
+  return picks.every((pick) => pick !== null) ? picks : null;
+}
+
+/** A word of the close with its time, or null: only a word that a hook can report. */
+function parseWord(raw) {
+  if (!raw || typeof raw !== "object" || typeof raw.word !== "string" || !Object.hasOwn(OUTCOME_BY, raw.word)) return null;
+  return Number.isFinite(raw.at) ? { word: raw.word, at: raw.at } : null;
+}
+
+/**
+ * The fields that only a question's entry has.
+ *
+ * @returns {QuestionFields}
+ */
+function questionFields(r) {
+  const handed = r.handed;
+  const outcome = parseWord(r.outcome);
+  return {
+    ask: true,
+    key: typeof r.key === "string" && UUID_RE.test(r.key) ? r.key : null,
+    twin: r.twin === true,
+    handed:
+      handed && typeof handed === "object" && UUID_RE.test(String(handed.decisionId)) && CALL_DIGEST_RE.test(String(handed.hash)) && Number.isFinite(handed.at)
+        ? { decisionId: String(handed.decisionId), hash: String(handed.hash), at: handed.at }
+        : null,
+    outcome: outcome && { word: outcome.word, picks: parsePicks(r.outcome.picks), at: outcome.at },
+    posted: parseWord(r.posted),
+  };
+}
 
 /**
  * A parsed hooks' state, repaired field by field.
@@ -328,6 +399,7 @@ export function parseHookState(value) {
         toolUseId: typeof r.toolUseId === "string" && TOOL_USE_ID_RE.test(r.toolUseId) ? r.toolUseId : null,
         call: typeof r.call === "string" && CALL_DIGEST_RE.test(r.call) ? r.call : null,
         accepted: r.accepted === true,
+        ...(r.ask === true ? questionFields(r) : {}),
       });
     }
   }
@@ -336,6 +408,25 @@ export function parseHookState(value) {
       if (out.claims.length >= MAX_REQUEST_MARKS) break;
       if (!c || typeof c !== "object" || !Number.isSafeInteger(c.pid) || c.pid <= 0 || !Number.isSafeInteger(c.n)) continue;
       out.claims.push({ pid: c.pid, n: c.n });
+    }
+  }
+  if (Array.isArray(value.calls)) {
+    for (const c of value.calls) {
+      if (out.calls.length >= MAX_REQUEST_MARKS) break;
+      if (!c || typeof c !== "object" || typeof c.id !== "string" || !TOOL_USE_ID_RE.test(c.id)) continue;
+      if (typeof c.call !== "string" || !CALL_DIGEST_RE.test(c.call) || !Number.isFinite(c.at)) continue;
+      out.calls.push({ id: c.id, call: c.call, at: c.at, n: Number.isSafeInteger(c.n) ? c.n : null });
+    }
+  }
+  if (Array.isArray(value.released)) {
+    for (const r of value.released) {
+      if (out.released.length >= MAX_REQUEST_MARKS) break;
+      if (!r || typeof r !== "object" || typeof r.key !== "string" || !UUID_RE.test(r.key)) continue;
+      out.released.push({
+        key: r.key,
+        toolUseId: typeof r.toolUseId === "string" && TOOL_USE_ID_RE.test(r.toolUseId) ? r.toolUseId : null,
+        call: typeof r.call === "string" && CALL_DIGEST_RE.test(r.call) ? r.call : null,
+      });
     }
   }
   return out;
@@ -354,15 +445,17 @@ const HOOK_LOCK_STALE_MS = 10_000;
 /**
  * Change the hooks' state under its lock: `fn` changes the state in place and
  * answers what the caller gets. Null with no key, or when the lock or the
- * write failed (a hook then does nothing). Never throws.
+ * write failed (a hook then does nothing). Never throws. `waitMs` is for the
+ * one caller with less time than that: a hook that SIGTERM stops.
  *
  * @template T
  * @param {string} dir
  * @param {string | null} key
  * @param {(state: HookState) => T} fn
+ * @param {{ waitMs?: number }} [options]
  * @returns {Promise<T | null>}
  */
-export async function updateHookState(dir, key, fn) {
+export async function updateHookState(dir, key, fn, { waitMs = HOOK_LOCK_WAIT_MS } = {}) {
   if (!key) return null;
   const file = hookStatePath(dir, key);
   try {
@@ -374,10 +467,83 @@ export async function updateHookState(dir, key, fn) {
         writeJsonAtomic(file, state);
         return out;
       },
-      { staleMs: HOOK_LOCK_STALE_MS, waitMs: HOOK_LOCK_WAIT_MS },
+      { staleMs: HOOK_LOCK_STALE_MS, waitMs },
     );
   } catch {
     return null;
+  }
+}
+
+/** A version as Claude Code writes it in its session file. */
+const CLAUDE_VERSION_RE = /^[0-9A-Za-z.+-]{1,40}$/;
+/** The longest session file of Claude Code that is read. */
+const CLAUDE_SESSION_MAX_CHARS = 262_144;
+
+/**
+ * CLAUDE CODE'S OWN FILE of a running session, `sessions/<pid>.json` in its
+ * settings folder: `~/.claude`, or `CLAUDE_CONFIG_DIR` when that is an
+ * absolute path (read from the vendor's documents, not walked). Two facts are
+ * taken: that the file is there (it goes 15 to 36 ms before the hooks of an
+ * ending session get SIGTERM, and Esc leaves it), and `version`. The hook's
+ * parent is that process, and `CLAUDE_PID` is its id (walked on 2.1.332 and
+ * 2.1.335). Null when there is no such file. Never throws, and no other field
+ * of the file leaves this function.
+ *
+ * @param {string | null} key
+ * @param {Record<string, string | undefined>} env
+ * @param {string} [home]
+ * @returns {{ version: string | null } | null}
+ */
+export function readClaudeSession(key, env, home = os.homedir()) {
+  if (!key) return null;
+  const named = env?.CLAUDE_CONFIG_DIR ?? "";
+  const folder = path.isAbsolute(named) ? named : path.join(home, ".claude");
+  const file = path.join(folder, "sessions", `${key}.json`);
+  // "There" is the file, not its text: a read in the middle of a write must not look like an ended session.
+  if (!fs.existsSync(file)) return null;
+  const version = readJson(file, CLAUDE_SESSION_MAX_CHARS)?.version;
+  return { version: typeof version === "string" && CLAUDE_VERSION_RE.test(version) ? version : null };
+}
+
+/**
+ * THE VERSIONS OF CLAUDE CODE THAT REFUSED AN ANSWER, `answers-off.json`
+ * beside the links, for each session of this computer. Only a version that was
+ * not walked goes in (`claudeWalked`), so a plugin release with a new walk
+ * takes it out of use. The newest `MAX_ANSWERS_OFF` are kept.
+ */
+export function answersOffPath(dir) {
+  return path.join(dir, "answers-off.json");
+}
+const MAX_ANSWERS_OFF = 32;
+
+/**
+ * @param {string} dir
+ * @returns {string[]}
+ */
+export function readAnswersOff(dir) {
+  const off = readJson(answersOffPath(dir));
+  return Array.isArray(off?.versions) ? off.versions.filter((v) => typeof v === "string" && CLAUDE_VERSION_RE.test(v)).slice(-MAX_ANSWERS_OFF) : [];
+}
+
+/**
+ * Put one version in that file. Answers whether it is there now. Never throws.
+ *
+ * @param {string} dir
+ * @param {string} version
+ */
+export async function addAnswersOff(dir, version) {
+  try {
+    return await withLock(
+      answersOffPath(dir),
+      async () => {
+        const versions = [...readAnswersOff(dir).filter((v) => v !== version), version].slice(-MAX_ANSWERS_OFF);
+        writeJsonAtomic(answersOffPath(dir), { v: 1, versions });
+        return true;
+      },
+      { staleMs: HOOK_LOCK_STALE_MS, waitMs: HOOK_LOCK_WAIT_MS },
+    );
+  } catch {
+    return false;
   }
 }
 

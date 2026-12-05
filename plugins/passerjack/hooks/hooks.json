@@ -1,5 +1,5 @@
 {
-  "description": "PasserJack Agents page: after a minute of silence, say that this session's turn ended (with its last message unless PASSERJACK_SHARE_LAST_MESSAGE=0) or that a permission prompt waits; when the person types again or an approved tool finishes or fails, say the session works. The PermissionRequest hook is the one synchronous hook: while the prompt stays live at the terminal, it lets you answer the prompt from the Agents page and prints only that answer. Every other hook is async, silent and exits 0.",
+  "description": "PasserJack Agents page: send the last message of each turn at its end (unless PASSERJACK_SHARE_LAST_MESSAGE=0); after a minute of silence, say that this session waits for you or that a permission prompt waits; when the person types again or an approved tool finishes or fails, say the session works. The PermissionRequest hook is the one synchronous hook: while the prompt or the question stays live at the terminal, it lets you answer it from the Agents page and prints only that answer. The hooks before and after a tool say which question was asked (questions only) and how it ended. Every other hook is async, silent and exits 0.",
   "hooks": {
     "SessionStart": [
       {
@@ -36,6 +36,14 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook.mjs\" pretool", "async": true, "timeout": 30 }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "hooks": [
@@ -47,6 +55,13 @@
       {
         "hooks": [
           { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook.mjs\" tool", "async": true, "timeout": 30 }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/hook.mjs\" batch", "async": true, "timeout": 30 }
         ]
       }
     ],

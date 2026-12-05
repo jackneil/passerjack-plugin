@@ -125,7 +125,8 @@ All settings are optional. The watcher reads them from the environment.
 | `PASSERJACK_WATCH_TAG` | `claude` | Items you tag with this wake the session. Set it to an empty value to turn items off. |
 | `PASSERJACK_WATCH_NAME` | unset | Adds a mailbox: messages sent to this name (`desk`, `laptop`) wake the session too, and the session is listed under this name. Without it the session still hears messages sent by hints, and Claude can give the session a name while it runs (see "Give the session a name"). When it is set, the watcher puts this name back each time it reconnects. |
 | `PASSERJACK_HELPER` | on (macOS and Linux) | The sessions on this computer that use one sign-in share one connection to PasserJack (see "Several sessions on one computer"). Exactly `0` makes each session on this computer hold its own connection. On Windows, each session always holds its own connection. |
-| `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send a finished turn's last message to your Agents page after a minute of silence. Exactly `0` turns that off on this computer: the page still shows that the session waits for you, with no text (see "The Agents page"). |
+| `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send the last message of each turn to your Agents page when the turn ends. Exactly `0` turns that off on this computer: the page still shows that the turn ended and that the session waits for you, with no text (see "The Agents page"). |
+| `PASSERJACK_SHARE_QUESTIONS` | on | The hooks send a question that Claude asks you, with its options, to your Agents page, and you can answer it there. Exactly `0` turns that off on this computer: the page shows only that Claude asks you a question (see "Answer a question from PasserJack"). |
 | `PASSERJACK_ORIGIN` | `https://passerjack.com` | Only for a local development server: `https://passerjack.com` or a localhost address, nothing else, so a project's settings cannot point your key somewhere else. The saved sign-in is used only for the origin it was made on. |
 
 The PasserJack tools themselves (`get_item`, `check_messages` and the rest) come
@@ -234,6 +235,15 @@ When Claude needs a decision and you are away, it asks with `message_user`
 and `question: true`. The page shows the question in amber, and your phone
 gets a push.
 
+When Claude needs a secret (a token, a password), it asks with `message_user`
+and `secret: true`. The page shows a card with the name of the key that asks.
+You type the secret on that card, and your browser encrypts it and puts it in
+your Vault. Claude gets the address of the new card and not the secret. It can
+read the card only while you have the Vault open for agents, and in that time it
+can read every card in the Vault. Do not type a secret in the message box: a
+message is plain text. The key of your `passerjack` MCP server needs the `write`
+and `secrets` scopes for this. The sign-in of this plugin does not have them.
+
 When Claude has news that cannot wait, it can send `message_user` with
 `push: true`. Your phone gets a push, and the message asks for nothing. Each
 session sends these pushes at most one time in 5 minutes, and your account
@@ -280,6 +290,11 @@ and it is never in a push, an export or a log line. An input over 4000
 characters is never cut: the page says that it is too long to show, and you
 can only Deny it there.
 
+A background agent's prompt is different. Claude Code does not show that
+prompt at the terminal while PasserJack waits for your answer. The page says
+so, and it has the button "Show it in Claude Code". Press it, and PasserJack
+lets go of the prompt. Claude Code then shows it at the terminal.
+
 The plugin answers these prompts itself, with no question to you:
 `check_messages`, `ack_message`, `message_user`, `set_status` and
 `list_sessions`, from the PasserJack MCP server named `passerjack` that you
@@ -298,6 +313,54 @@ settings cannot press Allow on this computer from another account.
 The prompt hook waits for your answer for up to 12 hours. A waiting hook is
 one small process and one request every 25 seconds.
 
+### Answer a question from PasserJack
+
+When Claude asks you a question in Claude Code (the `AskUserQuestion` tool),
+the plugin (version 0.6.0 and later) also shows it on the Agents page. You see
+each question, each option with its description and its preview, and a field
+for your own words. You can answer it there or in Claude Code. The first
+answer wins, and the other place closes.
+
+- An answer from the page needs the same check on the device as Allow: your
+  passkey, Face ID or Touch ID. One check is good for 10 minutes. A check that
+  you make for an answer does not cover Allow.
+- After a minute with no answer, your phone gets a push. The push and the bell
+  say only how many questions wait.
+- When the question closes, the page says how: your answer here, an answer in
+  Claude Code, Claude Code's own timer, or a close with no answer.
+
+You can answer from the page only when these are true. If one is not, the page
+shows the question, says why, and you answer it in Claude Code:
+
+- The session uses the browser sign-in that `/passerjack:connect` made on this
+  computer. A pasted key and `PASSERJACK_API_KEY` get no answer from the page.
+- Claude Code is version 2.1.332 or later. The plugin was tested with 2.1.332
+  and 2.1.336. If a newer version refuses an answer, the plugin stops the
+  answers for that version on this computer, and it still shows the questions.
+- The question has at most 32,000 characters. The plugin never cuts one.
+
+Claude Code does not show a background agent's question at the terminal while
+PasserJack waits for your answer. The card has the button "Show it in Claude
+Code" for it. When the page cannot answer the question, or when the plugin
+cannot reach PasserJack for two minutes, the plugin lets go of it, and Claude
+Code shows it at the terminal.
+
+What goes to PasserJack for this: the questions, the options, their
+descriptions and their previews, to your own account only. The server erases
+them when the question closes. It keeps the short header and the labels of
+the chosen options for 24 hours, so that the page can say what was answered.
+It never keeps your own words. None of it is in a push, an export or a log
+line.
+
+To keep the questions on this computer, set this before you start Claude Code:
+
+```
+export PASSERJACK_SHARE_QUESTIONS=0
+```
+
+Exactly `0` turns it off. The page then says only that Claude Code asks you a
+question.
+
 ### A key and a sign-in of two accounts
 
 When `PASSERJACK_API_KEY` and the saved sign-in belong to different accounts,
@@ -315,20 +378,23 @@ and each time the saved sign-in changes.
 
 ### What the hooks send, and where
 
-The plugin has seven hooks (`hooks/hooks.json`). Six run in the background,
-print nothing, and exit with no error whatever happens. The seventh, for a
-permission prompt, runs in the foreground: it prints only your answer from the
-Agents page, and prints nothing on every other path. A hook that sends
-something sends small requests to `POST /api/sessions/<id>/state` on
-PasserJack (and, for a permission prompt, `/api/sessions/<id>/permissions/...`),
-for the session that this watcher registered, with the credential that
-registered it:
+The plugin has hooks for nine events of Claude Code (`hooks/hooks.json`). Each
+one runs in the background, prints nothing, and exits with no error whatever
+happens, except one. The hook for a permission prompt or a question runs in
+the foreground: it prints only your answer from the Agents page, and prints
+nothing on every other path. A hook that sends something sends small requests
+to `POST /api/sessions/<id>/state` on PasserJack (and, for a permission prompt
+or a question, `/api/sessions/<id>/permissions/...`), for the session that this
+watcher registered, with the credential that registered it:
 
-- **After a turn ends.** When nothing happens for a minute (no prompt, no tool
-  result, no new turn, no `/clear`) and no background task other than this
-  watcher runs, it says that the session waits for you, with the turn's last
-  message. The text goes to your own PasserJack account and shows on the
-  Agents page. It never sends a push.
+- **A turn ends.** It sends the turn's last message at once, with the number
+  of background agents and background shells that still run. The text goes to
+  your own PasserJack account and shows on the Agents page. It never sends a
+  push.
+- **A minute after a turn ends.** When nothing happens in that minute (no
+  prompt, no tool result, no new turn, no `/clear`) and no background agent
+  runs, it says that the session waits for you. A background shell, for
+  example a development server, does not stop this.
 - **A permission prompt.** After 2 seconds, the prompt hook sends the tool's
   name and input, and waits for your answer (see "Answer a permission prompt
   from PasserJack"). After a minute with no answer it asks for a push. A
@@ -337,14 +403,25 @@ registered it:
   saved sign-in, or a prompt for a network request of a sandboxed command)
   gets the push after a minute, with the tool's name only: answer it at the
   terminal.
+- **A question.** After 2 seconds, the same hook sends the question and waits
+  for your answer (see "Answer a question from PasserJack"). Two background
+  hooks help it: one runs when Claude asks, and one runs when the question
+  ends. The end says how the question closed, with the numbers of the chosen
+  options and never a text.
 - **A tool finishes after a permission prompt.** It says that the session
   works again.
 - **You type.** Each prompt you type says that the session works, so a
   question you answer at the terminal never reaches your phone.
+- **A turn starts with no prompt from you** (a line of this watcher, a
+  background task that ended). It says that the session works. A prompt or a
+  question that waits stays open.
 
 The hooks keep a small file of their own beside the watcher's file: a counter,
-the permission prompt that is up, and one entry for each prompt hook that
-waits. It never holds a text, a key or a token.
+the permission prompt that is up, and one entry for each prompt or question
+that waits. For a question, the entry also holds the random number that names
+its request on PasserJack, so that a later hook can close it. The file never
+holds a text, a key or a token. A second small file holds the versions of
+Claude Code that refused an answer, when there are any.
 
 The watcher tells the hooks which session it holds through a small file in
 `~/.config/passerjack/sessions/` (`%LOCALAPPDATA%\PasserJack\sessions\` on
