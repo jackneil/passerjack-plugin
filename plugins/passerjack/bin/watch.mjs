@@ -107,10 +107,24 @@ import {
   sweepHelperSockets,
 } from "./helper.mjs";
 import { findOnPath, safeCwd } from "./programs.mjs";
-import { claudeKey, linkedElsewhere, linkHolder, linksDir, processAlive, removeLink, sessionClientId, sweepLinks, writeLink } from "./session-link.mjs";
+import {
+  claimKeeper,
+  claudeKey,
+  linkedElsewhere,
+  linkHolder,
+  linksDir,
+  processAlive,
+  releaseKeeper,
+  removeLink,
+  sessionClientId,
+  sweepLinks,
+  writeLink,
+} from "./session-link.mjs";
 import {
   ACCOUNTS_DIFFER_LINE,
   BurstWindow,
+  KEEPER_TICK_MS,
+  keeperBeatMs,
   LISTEN_HEALTHY_MS,
   LISTEN_OPEN_PATH,
   LISTEN_PLAN_WAIT_MS,
@@ -160,7 +174,7 @@ import {
   sessionIdFrom,
 } from "./watch-core.mjs";
 
-const VERSION = "0.6.0";
+const VERSION = "0.8.0";
 
 /**
  * Where this watcher tells the plugin's hooks which session it holds
@@ -170,7 +184,24 @@ const VERSION = "0.6.0";
 const LINKS_DIR = linksDir();
 const CLAUDE_KEY = claudeKey(process.env);
 
+/**
+ * THE PRESENCE KEEPER (`node watch.mjs --keep`, 0.7.0, #973i). The plugin's
+ * hooks start it, detached, when they find no live link: the monitor was
+ * stopped (an agent's TaskStop), failed at launch (seen on Windows), or never
+ * starts (a session of the Agent SDK). It is this file with no lanes and no
+ * lines: it registers the session, writes the link (`keeper: true`) so the
+ * hooks post, renews the sign-in for them (`keepFresh`), and registers again
+ * every `KEEPER_BEAT_MS`, so the row stays live. It never wakes the session.
+ * It leaves when Claude Code (`CLAUDE_PID`) is gone, and when a live watcher
+ * holds the link: a watcher that starts takes a keeper's link over
+ * (`Presence.ensureLink`). One keeper for each Claude Code process
+ * (`claimKeeper`).
+ */
+const KEEPER = process.argv.includes("--keep");
+
 function print(line) {
+  // The keeper's stdout goes nowhere, and it never prints.
+  if (KEEPER) return;
   process.stdout.write(`${line}\n`);
 }
 
@@ -589,6 +620,8 @@ class Presence {
   relink() {
     if (this.id === this.linkedId) return;
     if (this.id) {
+      // The keeper never writes over a live process's link: its guard leaves.
+      if (KEEPER && heldByOther()) return;
       this.linkWritten(writeLink(this.linkFor(this.id)));
     } else {
       // Only this watcher's own link: another watcher of the same Claude Code
@@ -607,22 +640,30 @@ class Presence {
   ensureLink() {
     if (!this.id || !CLAUDE_KEY) return;
     const held = linkHolder(LINKS_DIR, CLAUDE_KEY);
-    if (held && held.sessionId === this.id && (held.watcherPid === process.pid || processAlive(held.watcherPid))) {
-      // This watcher's own link keeps its remote-answer mark in step (D8).
-      if (held.watcherPid !== process.pid || held.remote === (this.auth.remote ?? null)) return;
+    if (held && held.watcherPid !== process.pid && processAlive(held.watcherPid)) {
+      // Another live process holds the link. The keeper never takes it (its
+      // guard leaves); a watcher leaves another watcher's link of this session
+      // alone, and takes a keeper's link over (0.7.0): the watcher is the one
+      // that can wake the session.
+      if (KEEPER) return;
+      if (!held.keeper && held.sessionId === this.id) return;
+    } else if (held && held.watcherPid === process.pid && held.sessionId === this.id && held.remote === (this.auth.remote ?? null)) {
+      // This process's own link keeps its remote-answer mark in step (D8).
+      return;
     }
     this.linkWritten(writeLink(this.linkFor(this.id)));
     this.linkedId = this.id;
   }
 
-  /** The link for session `id`: this watcher, and the remote-answer mark of its bearer or none (D8). */
+  /** The link for session `id`: this watcher, the remote-answer mark of its bearer or none (D8), and the keeper's mark. */
   linkFor(id) {
-    return { dir: LINKS_DIR, key: CLAUDE_KEY, sessionId: id, origin: this.config.origin, watcherPid: process.pid, remote: this.auth.remote ?? null };
+    return { dir: LINKS_DIR, key: CLAUDE_KEY, sessionId: id, origin: this.config.origin, watcherPid: process.pid, remote: this.auth.remote ?? null, keeper: KEEPER };
   }
 
   /** The remote-answer mark changed (the saved sign-in changed): write the link again at once. */
   refreshLink() {
     if (this.disabled || !this.id || !CLAUDE_KEY) return;
+    if (KEEPER && heldByOther()) return;
     this.linkWritten(writeLink(this.linkFor(this.id)));
     this.linkedId = this.id;
   }
@@ -837,10 +878,72 @@ let noSessionSaid = false;
 
 /** Exit once the key-refused line is written; see the 401 branch in `runLane`. */
 function stopOnDeadKey() {
+  // The keeper stays, silent, until Claude Code ends (its guard): a keeper
+  // that left would be started again by the next hook, a refused request a
+  // minute for nothing. The monitor says the key is dead.
+  if (KEEPER) return new Promise(() => {});
   // Exit once the line is written: stdout is asynchronous on some pipes, and
   // an exit ahead of the write would stop in silence.
   process.stdout.write(`${KEY_REFUSED_LINE}\n`, () => process.exit(0));
   return new Promise(() => {});
+}
+
+/** Does a live process other than this one hold this Claude Code process's link? */
+function heldByOther() {
+  const held = CLAUDE_KEY ? linkHolder(LINKS_DIR, CLAUDE_KEY) : null;
+  return Boolean(held && held.watcherPid !== process.pid && processAlive(held.watcherPid));
+}
+
+/**
+ * THE KEEPER'S BEAT: register the session again every `keeperBeatMs` (the
+ * same `clientId`, so the same row, its clock moved), until the credential's
+ * watch stops. A row that went (the owner ended it, or the sweep took it) comes
+ * back under a new id, and the link follows it (`Presence.post`).
+ */
+async function keepBeating(presence, auth) {
+  const beat = keeperBeatMs(process.env);
+  while (!auth.stopped) {
+    await sleep(beat, auth.signal);
+    if (auth.stopped) break;
+    presence.confirmedAt = 0;
+    await presence.register();
+    presence.ensureLink();
+  }
+}
+
+/**
+ * The keeper's guard, every `KEEPER_TICK_MS`: leave when Claude Code is gone,
+ * and when a live process other than this one holds the link (a watcher
+ * started, and took it over). The row stays: it goes quiet and expires as a
+ * watcher's does. Each `process.exit` here runs `keeperExit`, which removes
+ * the link first when it still names this keeper (#1051i), and never touches
+ * a link that a watcher took over.
+ */
+function keeperGuard() {
+  if (!CLAUDE_KEY || !processAlive(Number(CLAUDE_KEY))) process.exit(0);
+  if (heldByOther()) process.exit(0);
+}
+
+/**
+ * THE KEEPER'S EXIT HANDLER (#1051i): remove this keeper's link, as the
+ * monitor does when it leaves (`Presence.leave`), then give up its claim. A
+ * link that names a dead keeper was litter until the two-day `sweepLinks`,
+ * and a reused pid could make it read as live. Synchronous, as an `exit`
+ * handler must be.
+ *
+ * ONLY A LINK THAT NAMES THIS PROCESS IS TOUCHED. Two exits find a watcher's
+ * link: the guard's take-over exit, and a late keeper that leaves `main`
+ * because a watcher holds the link. `removeLink` alone would put that link
+ * back, but it first MOVES the file aside, so a hook that read in that moment
+ * found no link, and on a folder that refuses hard links (exFAT, some SMB
+ * mounts) the link stayed gone until the watcher's next tick (the security
+ * review of release 26). So the keeper reads the link first and calls
+ * `removeLink` only for its own; `removeLink` still decides atomically, for a
+ * watcher that takes the link over between the read and the remove.
+ */
+function keeperExit() {
+  if (linkHolder(LINKS_DIR, CLAUDE_KEY)?.watcherPid === process.pid) removeLink(LINKS_DIR, CLAUDE_KEY, process.pid);
+  releaseKeeper(LINKS_DIR, CLAUDE_KEY, process.pid);
 }
 
 /**
@@ -2703,6 +2806,12 @@ async function watchWith(config, auth, facts, current, saved = null) {
   linkTimer.unref?.();
   try {
     await presence.register();
+    if (KEEPER) {
+      // No lanes and no lines: the beat, until the credential's watch stops.
+      await keepBeating(presence, auth);
+      presence.leave();
+      return auth.stopReason ?? "stopped";
+    }
     const outage = new OutageMemo();
     // THE LISTEN CONTRACT FIRST (0.5.0), the old feeds when the server does
     // not serve it (a 404), and back to the contract when a probe from the
@@ -2852,6 +2961,15 @@ async function main() {
   if (!config.ok) {
     print(config.line);
     return;
+  }
+  if (KEEPER) {
+    // A keeper with no Claude Code to keep, a second keeper, or a session that
+    // a live process already holds: nothing to do.
+    if (!CLAUDE_KEY || !processAlive(Number(CLAUDE_KEY))) return;
+    if (!(await claimKeeper(LINKS_DIR, CLAUDE_KEY, process.pid))) return;
+    process.on("exit", keeperExit);
+    if (heldByOther()) return;
+    setInterval(keeperGuard, KEEPER_TICK_MS);
   }
   // Link files a crashed session left behind, days old: gone before this one writes its own.
   sweepLinks(LINKS_DIR);

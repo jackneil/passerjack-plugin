@@ -257,7 +257,7 @@ function clip(value, max) {
  * the remote to its slug, a detached `HEAD` to nothing. Absent fields are
  * left out rather than sent as null.
  *
- * @typedef {{ host: string, harness: string, name?: string, repo?: string, cwd?: string, branch?: string, clientId?: string, waits?: boolean }} SessionBody
+ * @typedef {{ host: string, harness: string, name?: string, repo?: string, cwd?: string, branch?: string, clientId?: string, waits?: boolean, entrypoint?: string }} SessionBody
  * @param {Record<string, string | undefined> | undefined} env
  * @param {{ hostname?: unknown, cwd?: unknown, remote?: unknown, branch?: unknown, clientId?: unknown } | undefined} facts
  * @returns {SessionBody}
@@ -281,7 +281,35 @@ export function sessionBody(env, facts) {
   // link key): without it they post nothing, and a session that said it
   // waits would never push a question at all.
   if (claudeKey(env)) body.waits = true;
+  // How Claude Code was started (0.7.0, #973i): `cli`, or `sdk-ts` for a
+  // program that drives it through the Agent SDK, so the Agents page can name
+  // such a session. One closed word; any other value is not sent.
+  const entrypoint = String(env?.CLAUDE_CODE_ENTRYPOINT ?? "").trim();
+  if (ENTRYPOINT_RE.test(entrypoint)) body.entrypoint = entrypoint;
   return body;
+}
+
+/** `CLAUDE_CODE_ENTRYPOINT`'s shape, the server's `SESSION_ENTRYPOINT_RE`. */
+export const ENTRYPOINT_RE = /^[a-z0-9._-]{1,32}$/;
+
+/**
+ * THE PRESENCE KEEPER (`watch.mjs --keep`, 0.7.0, #973i). Until then presence
+ * lived only in the monitor: when an agent stopped it, it failed at launch, or
+ * Claude Code never started one (the Agent SDK), nothing kept the session on
+ * the Agents page. The keeper registers the session again every
+ * `KEEPER_BEAT_MS`, well inside the server's ten minutes of life
+ * (`SESSION_LIVE_SECONDS`), and looks every `KEEPER_TICK_MS` whether Claude
+ * Code still runs and whether a watcher took the link.
+ */
+export const KEEPER_BEAT_MS = 240_000;
+export const KEEPER_TICK_MS = 3000;
+/** The shortest beat that `PASSERJACK_KEEP_BEAT_MS` may ask (a test seam: it can only beat more often). */
+export const KEEPER_BEAT_MIN_MS = 2000;
+
+/** The keeper's beat: `KEEPER_BEAT_MS`, or a shorter one from `PASSERJACK_KEEP_BEAT_MS` inside its bounds. */
+export function keeperBeatMs(env) {
+  const asked = Number(env?.PASSERJACK_KEEP_BEAT_MS);
+  return Number.isInteger(asked) && asked >= KEEPER_BEAT_MIN_MS && asked <= KEEPER_BEAT_MS ? asked : KEEPER_BEAT_MS;
 }
 
 /**
@@ -478,8 +506,28 @@ export function messageBellLine(bell, ownSessionId = null) {
   const subjectText = subject ? `, subject ${quoted(subject)}` : "";
   const to = oneLine(b.to, 32) ?? "?";
   const from = oneLine(b.from, 120) ?? "somebody";
-  const audience = to === OWNER_TARGET_NAME ? ownerAudience(b.targetSessionId, ownSessionId) : `for ${quoted(to)}`;
+  const maker = makerAudience(b.makerSessionId, ownSessionId);
+  const audience =
+    to === OWNER_TARGET_NAME ? ownerAudience(b.targetSessionId, ownSessionId) : (maker ?? `for ${quoted(to)}`);
   return `${LINE_PREFIX} message ${shortId(b.messageId)} ${audience} from ${quoted(from)}${subjectText}`;
+}
+
+/**
+ * Who a FORM'S message is for (#1039i): the session that made the card's
+ * form, which a newer server names as `makerSessionId`. This session's own
+ * reads `for this session <full id>`, which `check_messages` takes as it is;
+ * another session's reads `for session <id8>`, so a session that is not the
+ * maker sees at a glance that the message is not its own. Null when the frame
+ * names no maker session (every other message, and an older server).
+ *
+ * @param {unknown} maker
+ * @param {string | null} ownSessionId
+ */
+function makerAudience(maker, ownSessionId) {
+  const named = typeof maker === "string" && UUID_RE.test(maker) ? maker.toLowerCase() : null;
+  if (!named) return null;
+  const own = typeof ownSessionId === "string" && UUID_RE.test(ownSessionId) ? ownSessionId.toLowerCase() : null;
+  return named === own ? `for this session ${own}` : `for session ${shortId(named)}`;
 }
 
 /** The server's `catchupLine`. */
@@ -898,16 +946,21 @@ export function itemUnreadLine(data, tag) {
  * message and who it is for, and the agent reads it with `check_messages`.
  * An OWNER message (the event names its target session) keeps the owner's
  * line exactly (`ownerAudience`, the full session id, `from "you, on the
- * Agents page"`), which the skill acts on.
+ * Agents page"`), which the skill acts on. A FORM'S message for the session
+ * that made the form (#1039i, `makerSessionId`) names that session
+ * (`makerAudience`): `for this session <full id>` or `for session <id8>`.
  *
- * @param {{ messageId?: unknown, targetSessionId?: unknown } | null | undefined} data
+ * @param {{ messageId?: unknown, targetSessionId?: unknown, makerSessionId?: unknown } | null | undefined} data
  * @param {{ sessionId?: string | null, name?: string | null }} [who]
  */
 export function listenMessageLine(data, { sessionId = null, name = null } = {}) {
   const id = shortId(data?.messageId);
   const target = typeof data?.targetSessionId === "string" ? data.targetSessionId : null;
   if (target) return `${LINE_PREFIX} message ${id} ${ownerAudience(target, sessionId)} from ${quoted(OWNER_SENDER_LABEL)}`;
-  const audience = name ? `for ${quoted(name)}` : sessionId ? `for this session ${String(sessionId).toLowerCase()}` : "for this watch";
+  // A form's message names the session that made the form (#1039i).
+  const maker = makerAudience(data?.makerSessionId, sessionId);
+  const audience =
+    maker ?? (name ? `for ${quoted(name)}` : sessionId ? `for this session ${String(sessionId).toLowerCase()}` : "for this watch");
   return `${LINE_PREFIX} message ${id} ${audience}; read it with check_messages`;
 }
 

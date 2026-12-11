@@ -78,13 +78,18 @@ function readJson(file, maxChars = 4096) {
  * `remote` is the remote-answer mark of the watcher's bearer, or null when
  * that bearer gets no remote answers (D8).
  *
- * @param {{ dir: string, key: string | null, sessionId: string, origin: string, watcherPid: number, remote?: string | null }} link
+ * `keeper` (0.7.0, #973i) says that the presence keeper wrote it (`watch.mjs
+ * --keep`), not a monitor: a watcher that starts takes such a link over, and a
+ * keeper never writes over a live process's link.
+ *
+ * @param {{ dir: string, key: string | null, sessionId: string, origin: string, watcherPid: number, remote?: string | null, keeper?: boolean }} link
  * @returns {boolean}
  */
-export function writeLink({ dir, key, sessionId, origin, watcherPid, remote = null }) {
+export function writeLink({ dir, key, sessionId, origin, watcherPid, remote = null, keeper = false }) {
   if (!key || !UUID_RE.test(sessionId)) return false;
   const value = { v: 1, sessionId: sessionId.toLowerCase(), origin, watcherPid };
   if (typeof remote === "string" && MARK_RE.test(remote)) value.remote = remote;
+  if (keeper === true) value.keeper = true;
   try {
     writeJsonAtomic(linkPath(dir, key), value);
     return true;
@@ -158,7 +163,7 @@ export function linkHolder(dir, key) {
   if (!key) return null;
   const link = readJson(linkPath(dir, key));
   if (!link || link.v !== 1 || typeof link.sessionId !== "string" || !Number.isSafeInteger(link.watcherPid)) return null;
-  return { sessionId: link.sessionId, watcherPid: link.watcherPid, remote: remoteOf(link) };
+  return { sessionId: link.sessionId, watcherPid: link.watcherPid, remote: remoteOf(link), keeper: link.keeper === true };
 }
 
 /** A link's remote-answer mark, or null. */
@@ -215,7 +220,60 @@ export function readLink(dir, key, alive) {
   if (!link || link.v !== 1 || typeof link.sessionId !== "string" || !UUID_RE.test(link.sessionId)) return null;
   if (typeof link.origin !== "string" || !Number.isSafeInteger(link.watcherPid)) return null;
   if (!alive(link.watcherPid)) return null;
-  return { sessionId: link.sessionId, origin: link.origin, watcherPid: link.watcherPid, remote: remoteOf(link) };
+  return { sessionId: link.sessionId, origin: link.origin, watcherPid: link.watcherPid, remote: remoteOf(link), keeper: link.keeper === true };
+}
+
+/**
+ * THE KEEPER'S FILE (0.7.0, #973i): `<CLAUDE_PID>.keeper.json` beside the link,
+ * `{ v: 1, pid }`, the one presence keeper (`watch.mjs --keep`) of this Claude
+ * Code process. The keeper claims it under its lock at start and leaves when a
+ * live other keeper holds it, so two hooks that both start one end with one
+ * keeper. No credential, no text.
+ */
+export function keeperPath(dir, key) {
+  return path.join(dir, `${key}.keeper.json`);
+}
+
+/**
+ * The keeper's side: claim the file for `pid`. Answers false when a live other
+ * keeper holds it (this one leaves), or when the lock or the write failed.
+ * Never throws.
+ *
+ * @param {string} dir
+ * @param {string | null} key
+ * @param {number} pid
+ * @param {(pid: number) => boolean} [alive]
+ */
+export async function claimKeeper(dir, key, pid, alive = processAlive) {
+  if (!key) return false;
+  const file = keeperPath(dir, key);
+  try {
+    return await withLock(
+      file,
+      async () => {
+        const held = readJson(file);
+        if (held && held.v === 1 && Number.isSafeInteger(held.pid) && held.pid !== pid && alive(held.pid)) return false;
+        writeJsonAtomic(file, { v: 1, pid });
+        return true;
+      },
+      { staleMs: HOOK_LOCK_STALE_MS, waitMs: HOOK_LOCK_WAIT_MS },
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The hooks' side: the pid of this Claude Code process's live keeper, or null. Never throws. */
+export function liveKeeper(dir, key, alive = processAlive) {
+  if (!key) return null;
+  const held = readJson(keeperPath(dir, key));
+  return held && held.v === 1 && Number.isSafeInteger(held.pid) && held.pid > 0 && alive(held.pid) ? held.pid : null;
+}
+
+/** The keeper's way out: remove the file only while it names `pid`. Synchronous, for an `exit` handler. Never throws. */
+export function releaseKeeper(dir, key, pid) {
+  if (!key) return;
+  removeJsonIfOwned(keeperPath(dir, key), (held) => Boolean(held) && /** @type {{ pid?: unknown }} */ (held).pid === pid);
 }
 
 /** Whether a process id names a running process. */
@@ -278,6 +336,13 @@ export function processAlive(pid) {
  *     `{ id, call, at, n }`. PermissionRequest has no `tool_use_id`, so the
  *     request hook with the same digest takes one (`n` is its entry). One goes
  *     with its entry, at the end of its call, and at a typed prompt.
+ *   - `keeperAt` (0.7.0, #973i): when a hook last started the presence keeper
+ *     (`watch.mjs --keep`), or null. A hook starts one at most once in
+ *     `KEEPER_RESPAWN_MS` (`ensureKeeper` in `hook-core.mjs`).
+ *   - `progress` (0.7.0, #974i): `{ path, at }`, the transcript of the session
+ *     and the byte offset up to which its text blocks were sent as progress
+ *     notes. The path is a file name, never a text of the transcript; `at`
+ *     moves only under the lock, so two hooks never send one block twice.
  *   - `released` (0.6.0): the prompts that the owner sent back to the computer
  *     ("Show it in Claude Code"), `{ key, toolUseId, call }`. The request row is
  *     closed on the server, so `key` can only say that the dialog got its
@@ -297,7 +362,8 @@ export function hookStatePath(dir, key) {
  * @typedef {{ id: string, call: string, at: number, n: number | null }} CallMark
  * @typedef {{ pid: number, n: number }} ShellClaim
  * @typedef {{ key: string, toolUseId: string | null, call: string | null }} ReleasedMark
- * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[] }} HookState
+ * @typedef {{ path: string, at: number }} ProgressMark
+ * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null }} HookState
  */
 
 /**
@@ -306,8 +372,11 @@ export function hookStatePath(dir, key) {
  * @returns {HookState}
  */
 export function newHookState() {
-  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [] };
+  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null };
 }
+
+/** The longest transcript path that the state keeps (a path past it gets no progress notes). */
+export const MAX_TRANSCRIPT_PATH_CHARS = 4096;
 
 /**
  * The longest hooks' state file that is read. A file over it reads as a NEW
@@ -417,6 +486,21 @@ export function parseHookState(value) {
       if (typeof c.call !== "string" || !CALL_DIGEST_RE.test(c.call) || !Number.isFinite(c.at)) continue;
       out.calls.push({ id: c.id, call: c.call, at: c.at, n: Number.isSafeInteger(c.n) ? c.n : null });
     }
+  }
+  if (Number.isFinite(value.keeperAt) && value.keeperAt >= 0) out.keeperAt = value.keeperAt;
+  // When the maker hook last asked for the session id in auto mode (0.8.0, #1039i).
+  if (Number.isFinite(value.makerAskedAt) && value.makerAskedAt >= 0) out.makerAskedAt = value.makerAskedAt;
+  const g = value.progress;
+  if (
+    g &&
+    typeof g === "object" &&
+    typeof g.path === "string" &&
+    g.path.length > 0 &&
+    g.path.length <= MAX_TRANSCRIPT_PATH_CHARS &&
+    Number.isSafeInteger(g.at) &&
+    g.at >= 0
+  ) {
+    out.progress = { path: g.path, at: g.at };
   }
   if (Array.isArray(value.released)) {
     for (const r of value.released) {
@@ -556,12 +640,100 @@ export function sweepLinks(dir, now = Date.now()) {
     return;
   }
   for (const name of names) {
-    if (!/^[0-9]+\.(hooks\.)?json$/.test(name) && !name.endsWith(".tmp") && !name.endsWith(".lock")) continue;
+    if (!/^[0-9]+\.(hooks\.|keeper\.)?json$/.test(name) && !name.endsWith(".tmp") && !name.endsWith(".lock")) continue;
     const file = path.join(dir, name);
     try {
       if (now - fs.statSync(file).mtimeMs > STALE_LINK_MS) fs.rmSync(file, { force: true });
     } catch {
       // Raced with its owner, or not ours.
+    }
+  }
+}
+
+/** The chunk that `readTranscriptLines` reads at a time. */
+const TRANSCRIPT_CHUNK_BYTES = 1024 * 1024;
+/** A line longer than this whose start names no assistant record is passed over, not held (a tool's result can be many megabytes). */
+const TRANSCRIPT_LINE_PROBE_BYTES = 64 * 1024;
+/** How much of a long line's start is read for that test. */
+const TRANSCRIPT_LINE_HEAD_BYTES = 2048;
+/** Every assistant record carries this near its start (`message.role`), and no other record does. */
+const ASSISTANT_ROLE = '"role":"assistant"';
+
+/**
+ * THE TRANSCRIPT FROM A BYTE OFFSET (0.7.0, #974i, the progress notes of
+ * `runProgress` in `hook-core.mjs`): the whole lines from `from` to the last
+ * newline of the file, read in chunks, and `end`, the offset after that
+ * newline (a line that is still being written stays for the next read). NO CAP
+ * on the range: it can hold megabytes of tool results, and a cut would drop
+ * notes in silence. Only the lines of an assistant record are kept, and a long
+ * line whose start names no assistant record is passed over without being
+ * held. A `from` past the end (a file that shrank) answers no line and the
+ * file's size. Null when the file cannot be read. Never throws.
+ *
+ * @param {string} file
+ * @param {number} from
+ * @returns {{ lines: string[], end: number } | null}
+ */
+export function readTranscriptLines(file, from) {
+  let handle = null;
+  try {
+    handle = fs.openSync(file, "r");
+    const { size } = fs.fstatSync(handle);
+    if (from >= size) return { lines: [], end: size };
+    const lines = [];
+    const chunk = Buffer.alloc(TRANSCRIPT_CHUNK_BYTES);
+    /** The pieces of the line that is being read, and their length. */
+    let current = [];
+    let currentBytes = 0;
+    let skipping = false;
+    /** The current line was long enough to be tested once, and it is an assistant's. */
+    let probed = false;
+    let pos = from;
+    let end = from;
+    const keep = (piece) => {
+      if (skipping || piece.length === 0) return;
+      current.push(Buffer.from(piece));
+      currentBytes += piece.length;
+      if (!probed && currentBytes > TRANSCRIPT_LINE_PROBE_BYTES) {
+        probed = true;
+        const head = Buffer.concat(current).subarray(0, TRANSCRIPT_LINE_HEAD_BYTES).toString("utf8");
+        if (!head.includes(ASSISTANT_ROLE)) {
+          skipping = true;
+          current = [];
+          currentBytes = 0;
+        }
+      }
+    };
+    while (pos < size) {
+      const n = fs.readSync(handle, chunk, 0, Math.min(chunk.length, size - pos), pos);
+      if (n <= 0) break;
+      let start = 0;
+      for (let nl = chunk.indexOf(0x0a, start); nl !== -1 && nl < n; nl = chunk.indexOf(0x0a, start)) {
+        keep(chunk.subarray(start, nl));
+        if (!skipping && currentBytes > 0) {
+          const line = Buffer.concat(current).toString("utf8");
+          if (line.includes(ASSISTANT_ROLE)) lines.push(line);
+        }
+        current = [];
+        currentBytes = 0;
+        skipping = false;
+        probed = false;
+        start = nl + 1;
+        end = pos + start;
+      }
+      keep(chunk.subarray(start, n));
+      pos += n;
+    }
+    return { lines, end };
+  } catch {
+    return null;
+  } finally {
+    if (handle !== null) {
+      try {
+        fs.closeSync(handle);
+      } catch {
+        // Closed already.
+      }
     }
   }
 }

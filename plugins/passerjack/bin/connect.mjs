@@ -110,15 +110,120 @@ export function connectProduct(fileUrl) {
 /** The name the consent screen and Settings > Agents > Connected apps show for this machine. */
 export function clientName(hostname, product = "claude-code") {
   const host = oneLine(hostname, 80) ?? "this computer";
-  const name = product === "bridge" ? `PasserJack bridge on ${host}` : `PasserJack for Claude Code on ${host}`;
+  // The passerjack tool's sign-in is the computer's sign-in (D8 and D14 of the CLI design).
+  const name = product === "bridge" ? `PasserJack bridge on ${host}` : product === "cli" ? `PasserJack on ${host}` : `PasserJack for Claude Code on ${host}`;
   return name.slice(0, MAX_CLIENT_NAME_CHARS);
+}
+
+/**
+ * WHERE THE PLUGIN FINDS THE BROWSER OPENER AND THE CLIPBOARD READERS on macOS
+ * and Linux: these fixed system folders, NEVER PATH. A repository's settings
+ * (`.claude/settings.json` env, a workspace terminal setting) can put a folder
+ * of the project first on PATH, and a file named `open` or `xdg-open` there
+ * ran as the person, with the sign-in address (M64 SEC-01: the class of the
+ * `ps` and `claude` lookups that the passerjack tool fences). A program that
+ * is not in these folders does not start: the sign-in address is printed in
+ * any case, and `--paste <file>` reads a key with no clipboard.
+ */
+export const SYSTEM_PROGRAM_DIRS = ["/usr/bin", "/bin"];
+
+/**
+ * The PATH that the browser opener gets on macOS and Linux. `xdg-open` is a
+ * shell script that finds `gio`, `xdg-mime` and the browser through PATH, so
+ * the caller's PATH would bring the project's folder back.
+ */
+export const OPENER_CHILD_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin";
+
+/**
+ * THE ENVIRONMENT OF THE BROWSER OPENER AND THE CLIPBOARD READERS on Linux
+ * (and each other system of `xdg-open`): an allowlist, never the caller's
+ * whole environment (M64 CONFIRM-07). `xdg-open` runs each entry of
+ * `BROWSER`, and reads the handlers in the XDG folders that the environment
+ * names, so the repository settings that could put a folder of the project
+ * on PATH could also choose the program that got the sign-in address. These
+ * variables are what a desktop session needs, and none of them names a
+ * program or a folder of handlers. HOME is not in the list: with no
+ * XDG config or data home variable, `xdg-open` reads its handlers under
+ * `$HOME/.config` and `$HOME/.local/share`, and the same settings can set
+ * HOME, so the opener gets the account's own home from the operating system
+ * (`accountHome`), never the caller's HOME. The session variables tell `xdg-open`
+ * which desktop runs (M64 FINAL-02: on KDE Plasma with no
+ * `KDE_SESSION_VERSION`, `xdg-open` runs `kfmclient`, which Plasma 5 and 6
+ * do not have, so no tab opened). `XAUTHORITY` names the file of the X
+ * session's cookie, which a program reads and never runs. `WSL_INTEROP` and
+ * `WSL_DISTRO_NAME` let `xdg-open` and `wslview` reach Windows from WSL.
+ */
+export const OPENER_CHILD_ENV = [
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_CURRENT_DESKTOP",
+  "XDG_SESSION_TYPE",
+  "XDG_SESSION_ID",
+  "XDG_SESSION_DESKTOP",
+  "DESKTOP_SESSION",
+  "KDE_SESSION_VERSION",
+  "KDE_FULL_SESSION",
+  "GNOME_DESKTOP_SESSION_ID",
+  "MATE_DESKTOP_SESSION_ID",
+  "XAUTHORITY",
+  "WSL_INTEROP",
+  "WSL_DISTRO_NAME",
+];
+
+/**
+ * The home folder of the account that runs this program, from the operating
+ * system's account record (`os.userInfo`), never from HOME. Null when the
+ * account has no record (a container with no passwd entry): then the opener
+ * gets no HOME, and the printed address is the way in if it cannot start.
+ *
+ * @returns {string | null}
+ */
+export function accountHome() {
+  try {
+    const dir = os.userInfo().homedir;
+    return typeof dir === "string" && path.isAbsolute(dir) ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The environment of the opener and the clipboard readers on Linux:
+ * `OPENER_CHILD_ENV` and each `LC_*` variable of `env`, the variables of
+ * `extra` (the passerjack tool passes the XDG folder variables with the
+ * folders that its project fence keeps; `/passerjack:connect` has no fence
+ * and passes none, so `xdg-open` reads its default folders), and `childPath`
+ * as PATH. AN EMPTY
+ * `childPath` IS NONE (M64 CONFIRM-06): the tool's fenced PATH is empty when
+ * PATH is not set or holds only folders of the project, and `/bin/sh` with
+ * `PATH=""` finds a program in the current folder, which is the person's.
+ * Then the PATH is `OPENER_CHILD_PATH`.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @param {{ childPath?: string | null, extra?: Record<string, string> | null, homeDir?: string | null }} [options]
+ * @returns {Record<string, string>}
+ */
+export function openerEnv(env, { childPath = null, extra = null, homeDir = accountHome() } = {}) {
+  const out = {};
+  if (typeof homeDir === "string" && path.isAbsolute(homeDir)) out.HOME = homeDir;
+  for (const [name, value] of Object.entries(env ?? {})) {
+    if (typeof value === "string" && (OPENER_CHILD_ENV.includes(name) || /^LC_[A-Z_]+$/.test(name))) out[name] = value;
+  }
+  for (const [name, value] of Object.entries(extra ?? {})) if (typeof value === "string") out[name] = value;
+  out.PATH = childPath || OPENER_CHILD_PATH;
+  return out;
 }
 
 /**
  * The program and argument list that open `url` in the default browser. Never
  * a shell. On Windows the program is the System32 copy by its absolute path
- * (see `programs.mjs`); elsewhere it is a name that `findOnPath` turns into an
- * absolute path from absolute PATH entries only.
+ * (see `programs.mjs`); elsewhere it is a name that `resolveProgram` finds in
+ * the fixed system folders only (`SYSTEM_PROGRAM_DIRS`).
  *
  * @param {string} platform
  * @param {string} url
@@ -133,19 +238,63 @@ export function openCommand(platform, url, env = process.env) {
   return ["xdg-open", [url]];
 }
 
-/** `cmd` as an absolute path: kept when it is one, else looked up in absolute PATH entries. Null when not found. */
-function resolveProgram(cmd, platform, env) {
+/**
+ * `cmd` as an absolute path: kept when it is one; on macOS and Linux a name is
+ * looked up in the fixed system folders only (`SYSTEM_PROGRAM_DIRS`), never in
+ * PATH; on Windows in absolute PATH entries (every program there is a System32
+ * path already). Null when not found.
+ */
+function resolveProgram(cmd, platform, env, isProgram) {
   if (platform === "win32" ? /^[A-Za-z]:[\\/]/.test(cmd) : path.posix.isAbsolute(cmd)) return cmd;
-  return findOnPath(cmd, { env, platform });
+  if (platform === "win32") return findOnPath(cmd, { env, platform, isProgram });
+  return findOnPath(cmd, { env: { PATH: SYSTEM_PROGRAM_DIRS.join(":") }, platform, isProgram });
 }
 
-function defaultOpenBrowser(platform, env) {
+/**
+ * The program and the argument list that the browser opener starts for
+ * `url`, or null when the fixed place holds none and `fallback` (the
+ * passerjack tool's lookup with the project fence) finds none either. Then
+ * the printed address is the way in.
+ *
+ * @param {string} platform
+ * @param {string} url
+ * @param {Record<string, string | undefined>} [env]
+ * @param {{ isProgram?: (file: string) => boolean, fallback?: ((name: string) => string | null) | null }} [options]
+ * @returns {[string, string[]] | null}
+ */
+export function openerFor(platform, url, env = process.env, { isProgram, fallback = null } = {}) {
+  const [cmd, args] = openCommand(platform, url, env);
+  const program = resolveProgram(cmd, platform, env, isProgram) ?? fallback?.(cmd) ?? null;
+  return program ? [program, args] : null;
+}
+
+/**
+ * The browser opener: `openerFor`'s program, started with no shell. On macOS
+ * its PATH is `childPath` (`OPENER_CHILD_PATH` when there is none or it is
+ * empty; the passerjack tool gives the person's PATH with the project's
+ * folders taken out). On Linux its whole environment is `openerEnv` (the
+ * allowlist, the caller's `extraEnv`, the same PATH).
+ *
+ * @param {string} platform
+ * @param {Record<string, string | undefined>} env
+ * @param {{ fallback?: ((name: string) => string | null) | null, childPath?: string | null,
+ *   extraEnv?: Record<string, string> | null }} [options]
+ */
+export function browserOpener(platform, env, { fallback = null, childPath = null, extraEnv = null } = {}) {
   return (url) => {
-    const [cmd, args] = openCommand(platform, url, env);
-    const program = resolveProgram(cmd, platform, env);
-    if (!program) return; // No opener on this machine: the printed address is the way in.
+    const found = openerFor(platform, url, env, { fallback });
+    if (!found) return; // No opener on this machine: the printed address is the way in.
+    const [program, args] = found;
     try {
-      const child = spawn(program, args, { stdio: "ignore", detached: true, windowsHide: true, cwd: safeCwd(platform, env) });
+      const options = { stdio: "ignore", detached: true, windowsHide: true, cwd: safeCwd(platform, env) };
+      if (platform === "darwin") {
+        // The account's own home on macOS too, never the caller's HOME (see `OPENER_CHILD_ENV`).
+        const { HOME: _callerHome, ...rest } = env;
+        const home = accountHome();
+        options.env = { ...rest, ...(home ? { HOME: home } : {}), PATH: childPath || OPENER_CHILD_PATH };
+      }
+      else if (platform !== "win32") options.env = openerEnv(env, { childPath, extra: extraEnv });
+      const child = spawn(program, args, options);
       child.on("error", () => {});
       child.unref();
     } catch {
@@ -154,7 +303,18 @@ function defaultOpenBrowser(platform, env) {
   };
 }
 
-function execTextFor(platform, env) {
+/**
+ * The runner of the clipboard readers: `cmd` from the fixed system folders
+ * (`resolveProgram`), no shell, and on Linux the opener's allowlisted
+ * environment with nothing extra (`openerEnv`, M64 CONFIRM-07).
+ * `spawnFile` is `execFile`; a test passes its own.
+ *
+ * @param {string} platform
+ * @param {Record<string, string | undefined>} env
+ * @param {(file: string, args: string[], options: any, done: (err: any, stdout: any) => void) => unknown} [spawnFile]
+ * @returns {(cmd: string, args: string[]) => Promise<string>}
+ */
+export function execTextFor(platform, env, spawnFile = execFile) {
   return (cmd, args) =>
     new Promise((resolve, reject) => {
       const program = resolveProgram(cmd, platform, env);
@@ -162,10 +322,11 @@ function execTextFor(platform, env) {
         reject(Object.assign(new Error("not found"), { code: "ENOENT" }));
         return;
       }
-      execFile(
+      const linux = platform !== "win32" && platform !== "darwin";
+      spawnFile(
         program,
         args,
-        { timeout: 5000, windowsHide: true, encoding: "utf8", maxBuffer: 1 << 20, cwd: safeCwd(platform, env) },
+        { timeout: 5000, windowsHide: true, encoding: "utf8", maxBuffer: 1 << 20, cwd: safeCwd(platform, env), ...(linux ? { env: openerEnv(env) } : {}) },
         (err, stdout) => {
           if (err) reject(err);
           else resolve(String(stdout ?? ""));
@@ -445,7 +606,9 @@ async function signIn(ctx, origin, file) {
   const server = createServer();
   let port;
   try {
-    port = previousPort ? await listen(server, previousPort).catch(() => listen(server, 0)) : await listen(server, 0);
+    // A fixed port (the passerjack tool's --port, for an SSH tunnel) is that port or nothing.
+    if (ctx.port) port = await listen(server, ctx.port);
+    else port = previousPort ? await listen(server, previousPort).catch(() => listen(server, 0)) : await listen(server, 0);
   } catch {
     return failed(ctx, "could not open a port on 127.0.0.1 for the sign-in to come back to");
   }
@@ -462,14 +625,14 @@ async function signIn(ctx, origin, file) {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify({
-          client_name: clientName(ctx.hostname, connectProduct(import.meta.url)),
+          client_name: clientName(ctx.hostname, ctx.product),
           redirect_uris: [redirectUri],
           token_endpoint_auth_method: "none",
           grant_types: ["authorization_code", "refresh_token"],
           response_types: ["code"],
         }),
       });
-      if (reg.status === 429) return failed(ctx, "PasserJack is busy. Wait a few minutes, then run /passerjack:connect again");
+      if (reg.status === 429) return failed(ctx, `PasserJack is busy. Wait a few minutes, then run ${ctx.again} again`);
       if (!reg.ok || typeof reg.body?.client_id !== "string" || !reg.body.client_id) {
         const why = oneLine(reg.body?.error_description, 160);
         return failed(ctx, `the server refused to register this machine (${reg.status}${why ? `, ${why}` : ""})`);
@@ -524,7 +687,7 @@ async function signIn(ctx, origin, file) {
             res,
             400,
             "PasserJack did not connect",
-            "This answer did not match the sign-in that Claude Code started. Close this tab and run /passerjack:connect again.",
+            `This answer did not match the sign-in that ${ctx.app} started. Close this tab and run ${ctx.again} again.`,
           );
           return;
         }
@@ -546,9 +709,9 @@ async function signIn(ctx, origin, file) {
         }
         const result = await exchangeAndSave(ctx, meta, file, { origin, code, redirectUri, clientId, verifier });
         if (result.kind === "ok") {
-          page(res, 200, "PasserJack is connected", "You can close this tab and go back to Claude Code.");
+          page(res, 200, "PasserJack is connected", `You can close this tab and go back to ${ctx.app}.`);
         } else {
-          page(res, 502, "PasserJack did not connect", "The sign-in did not finish. Close this tab and run /passerjack:connect again.");
+          page(res, 502, "PasserJack did not connect", `The sign-in did not finish. Close this tab and run ${ctx.again} again.`);
         }
         resolve(result);
       });
@@ -556,18 +719,22 @@ async function signIn(ctx, origin, file) {
       ctx.print(`${LINE_PREFIX} a browser tab opens for the sign-in; if it does not, open this address: ${authorize.toString()}`);
       if (looksRemote(ctx.env, ctx.platform)) {
         ctx.print(
-          `${LINE_PREFIX} this computer is remote or has no desktop. Open the address on any computer and press Connect. If the next page does not load, copy its full address (it starts with http://127.0.0.1:${port}/callback) and give it to Claude`,
+          `${LINE_PREFIX} this computer is remote or has no desktop. Open the address on any computer and press Connect. If the next page does not load, copy its full address (it starts with http://127.0.0.1:${port}/callback) and give it to ${ctx.relayTo}`,
         );
       }
       Promise.resolve()
         .then(() => ctx.openBrowser(authorize.toString()))
+        .catch(() => {});
+      // The passerjack tool asks for the relayed address on its terminal while this waits.
+      Promise.resolve()
+        .then(() => ctx.afterOpen?.({ port, remote: looksRemote(ctx.env, ctx.platform) }))
         .catch(() => {});
     });
 
     if (outcome.kind === "timeout") {
       const minutes = Math.max(1, Math.round(ctx.timeoutMs / 60_000));
       ctx.print(
-        `${LINE_PREFIX} connect stopped: no sign-in after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. Run /passerjack:connect again`,
+        `${LINE_PREFIX} connect stopped: no sign-in after ${minutes} ${minutes === 1 ? "minute" : "minutes"}. Run ${ctx.again} again`,
       );
       return 1;
     }
@@ -576,7 +743,7 @@ async function signIn(ctx, origin, file) {
       return failed(ctx, `the server did not accept the sign-in code (${outcome.status || "no answer"})`);
     }
     if (outcome.kind === "busy") {
-      return failed(ctx, "another PasserJack process held the sign-in file for too long. Run /passerjack:connect again");
+      return failed(ctx, `another PasserJack process held the sign-in file for too long. Run ${ctx.again} again`);
     }
     if (outcome.kind === "save-failed") {
       // The server made a connection that no file holds: end it.
@@ -588,7 +755,7 @@ async function signIn(ctx, origin, file) {
     await endPrevious(ctx, before, cred);
     const { status, who } = await whoAmI(ctx, origin, cred.accessToken);
     if (status === 401 || status === 403) {
-      return failed(ctx, `${origin} did not let the new sign-in read this account (${status}). Run /passerjack:connect again`);
+      return failed(ctx, `${origin} did not let the new sign-in read this account (${status}). Run ${ctx.again} again`);
     }
     if (status !== 200) {
       ctx.print(
@@ -639,13 +806,13 @@ async function relay(ctx, address) {
     status = res.status;
     text = await res.text().catch(() => "");
   } catch {
-    return failed(ctx, "no sign-in waits at that address on this computer. Run /passerjack:connect, then give Claude the new address");
+    return failed(ctx, `no sign-in waits at that address on this computer. Run ${ctx.again}, then give ${ctx.relayTo} the new address`);
   }
   if (status === 200 && text.includes("PasserJack is connected")) {
-    ctx.print(`${LINE_PREFIX} the sign-in reached the waiting /passerjack:connect`);
+    ctx.print(`${LINE_PREFIX} the sign-in reached the waiting ${ctx.again}`);
     return 0;
   }
-  if (status === 410) return failed(ctx, "that sign-in is already finished. Run /passerjack:connect again for a new one");
+  if (status === 410) return failed(ctx, `that sign-in is already finished. Run ${ctx.again} again for a new one`);
   return failed(ctx, `the waiting sign-in did not take that address (${status || "no answer"})`);
 }
 
@@ -682,7 +849,7 @@ async function pastedText(ctx, from) {
   if (!from) {
     const text = await ctx.readClipboard(ctx.platform);
     return text === null
-      ? { failed: "could not read the clipboard. Copy the key in PasserJack, then run /passerjack:connect --paste again. Or put the key in a file and run /passerjack:connect --paste <file>" }
+      ? { failed: `could not read the clipboard. Copy the key in PasserJack, then run ${ctx.pasteCommand} again. Or put the key in a file and run ${ctx.pasteCommand} <file>` }
       : { text };
   }
   try {
@@ -777,12 +944,12 @@ async function liveWho(ctx, file, cred) {
 async function status(ctx, origin, file) {
   const cred = readCredentials(file);
   if (!cred) {
-    ctx.print(`${LINE_PREFIX} not connected: run /passerjack:connect`);
+    ctx.print(`${LINE_PREFIX} not connected: run ${ctx.again}`);
     noteEnvKey(ctx);
     return 1;
   }
   if (cred.origin !== origin) {
-    ctx.print(`${LINE_PREFIX} not connected on ${origin}: the saved sign-in is for ${cred.origin}. Run /passerjack:connect`);
+    ctx.print(`${LINE_PREFIX} not connected on ${origin}: the saved sign-in is for ${cred.origin}. Run ${ctx.again}`);
     return 1;
   }
   const how = cred.kind === "oauth" ? " (browser sign-in)" : " (saved API key)";
@@ -791,7 +958,7 @@ async function status(ctx, origin, file) {
     // Never "connected": the setup page skips the sign-in on that word, and
     // the file holds a refresh token that the server already spent.
     ctx.print(
-      `${LINE_PREFIX} sign-in not saved on ${origin}: the server renewed it, but the credentials file could not be written. Make the file and its folder writable, then run /passerjack:connect`,
+      `${LINE_PREFIX} sign-in not saved on ${origin}: the server renewed it, but the credentials file could not be written. Make the file and its folder writable, then run ${ctx.again}`,
     );
     return 1;
   }
@@ -801,7 +968,7 @@ async function status(ctx, origin, file) {
     return 0;
   }
   if (live.status === 401) {
-    ctx.print(`${LINE_PREFIX} the saved sign-in on ${origin} no longer works: run /passerjack:connect`);
+    ctx.print(`${LINE_PREFIX} the saved sign-in on ${origin} no longer works: run ${ctx.again}`);
     return 1;
   }
   ctx.print(`${LINE_PREFIX} saved sign-in on ${origin}${how}, but ${origin} did not answer (${live.status || "no answer"})`);
@@ -835,7 +1002,7 @@ async function signOut(ctx, origin, file) {
       return { kind: "done", cred };
     });
   } catch {
-    return failed(ctx, "another PasserJack process held the sign-in file for too long. Run /passerjack:connect --sign-out again");
+    return failed(ctx, `another PasserJack process held the sign-in file for too long. Run ${ctx.signOutCommand} again`);
   }
   if (out.kind === "none") {
     ctx.print(`${LINE_PREFIX} not connected: nothing to sign out${out.removed ? " (an unreadable file was removed)" : ""}`);
@@ -843,7 +1010,7 @@ async function signOut(ctx, origin, file) {
   }
   if (out.kind === "not-revoked") {
     ctx.print(
-      `${LINE_PREFIX} sign-out not finished: ${out.cred.origin} did not confirm it (${out.status || "no answer"}). The connection is still live. Run /passerjack:connect --sign-out again, or disconnect it in Settings > Agents > Connected apps`,
+      `${LINE_PREFIX} sign-out not finished: ${out.cred.origin} did not confirm it (${out.status || "no answer"}). The connection is still live. Run ${ctx.signOutCommand} again, or disconnect it in Settings > Agents > Connected apps`,
     );
     return 1;
   }
@@ -895,11 +1062,20 @@ export async function run(argv, deps = {}) {
     platform,
     hostname: deps.hostname ?? os.hostname(),
     print: deps.print ?? ((line) => process.stdout.write(`${line}\n`)),
-    openBrowser: deps.openBrowser ?? defaultOpenBrowser(platform, env),
+    openBrowser: deps.openBrowser ?? browserOpener(platform, env),
     readClipboard: deps.readClipboard ?? ((p) => readClipboard(p, execTextFor(p, env), env)),
     fetch: deps.fetch ?? fetch,
     timeoutMs: deps.timeoutMs ?? SIGN_IN_TIMEOUT_MS,
     refusedRetryMs: deps.refusedRetryMs,
+    // The passerjack tool's own seams (CLI design D8, 8.3). The defaults are this command's words.
+    product: deps.product ?? connectProduct(import.meta.url),
+    again: deps.again ?? "/passerjack:connect",
+    app: deps.app ?? "Claude Code",
+    relayTo: deps.relayTo ?? "Claude",
+    signOutCommand: deps.signOutCommand ?? "/passerjack:connect --sign-out",
+    pasteCommand: deps.pasteCommand ?? "/passerjack:connect --paste",
+    port: deps.port ?? 0,
+    afterOpen: deps.afterOpen ?? null,
   };
   const parsed = parseArgs(argv);
   if (!parsed) {

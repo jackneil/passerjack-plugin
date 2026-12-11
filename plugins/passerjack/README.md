@@ -25,6 +25,16 @@ not edit a shell profile, copy a key or restart Claude Code.
 
 The watcher runs as a plugin monitor, which Claude Code starts in the
 background for every interactive session. It does not run under `claude -p`.
+It never ends by design: do not stop it to close out a goal. The skill tells
+Claude the same.
+
+The session stays on the Agents page also when no watcher runs: when the
+monitor was stopped, failed to start, or never starts (a program that drives
+Claude Code through the Agent SDK). The hooks then start a small keeper
+process. The keeper registers the session, keeps it live on the Agents page,
+and keeps the sign-in current for the hooks. It prints nothing and never wakes
+the session. It stops when Claude Code stops, and it gives the session back
+to the watcher when a watcher starts.
 
 From 0.5.0 the watcher holds ONE connection for items and messages when the
 server offers it, and the old two connections when the server does not. It
@@ -125,7 +135,7 @@ All settings are optional. The watcher reads them from the environment.
 | `PASSERJACK_WATCH_TAG` | `claude` | Items you tag with this wake the session. Set it to an empty value to turn items off. |
 | `PASSERJACK_WATCH_NAME` | unset | Adds a mailbox: messages sent to this name (`desk`, `laptop`) wake the session too, and the session is listed under this name. Without it the session still hears messages sent by hints, and Claude can give the session a name while it runs (see "Give the session a name"). When it is set, the watcher puts this name back each time it reconnects. |
 | `PASSERJACK_HELPER` | on (macOS and Linux) | The sessions on this computer that use one sign-in share one connection to PasserJack (see "Several sessions on one computer"). Exactly `0` makes each session on this computer hold its own connection. On Windows, each session always holds its own connection. |
-| `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send the last message of each turn to your Agents page when the turn ends. Exactly `0` turns that off on this computer: the page still shows that the turn ended and that the session waits for you, with no text (see "The Agents page"). |
+| `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send the session's words to your Agents page: the last message of each turn when the turn ends, and (from 0.7.0) the words that Claude writes between its tool calls while it works. Exactly `0` turns both off on this computer: the page still shows that the turn ended and that the session waits for you, with no text (see "The Agents page"). |
 | `PASSERJACK_SHARE_QUESTIONS` | on | The hooks send a question that Claude asks you, with its options, to your Agents page, and you can answer it there. Exactly `0` turns that off on this computer: the page shows only that Claude asks you a question (see "Answer a question from PasserJack"). |
 | `PASSERJACK_ORIGIN` | `https://passerjack.com` | Only for a local development server: `https://passerjack.com` or a localhost address, nothing else, so a project's settings cannot point your key somewhere else. The saved sign-in is used only for the origin it was made on. |
 
@@ -380,17 +390,27 @@ and each time the saved sign-in changes.
 
 The plugin has hooks for nine events of Claude Code (`hooks/hooks.json`). Each
 one runs in the background, prints nothing, and exits with no error whatever
-happens, except one. The hook for a permission prompt or a question runs in
+happens, except two. The hook for a permission prompt or a question runs in
 the foreground: it prints only your answer from the Agents page, and prints
-nothing on every other path. A hook that sends something sends small requests
+nothing on every other path. From 0.8.0, the hook for PasserJack's
+`create_item`, `publish_page` and `put_part` also runs in the foreground (see
+"A form's answers come back to the session that made it"). A hook that sends something sends small requests
 to `POST /api/sessions/<id>/state` on PasserJack (and, for a permission prompt
 or a question, `/api/sessions/<id>/permissions/...`), for the session that this
 watcher registered, with the credential that registered it:
 
+- **A batch of tool calls ends** (0.7.0). It sends the words that Claude
+  wrote before those tool calls, as one progress note. The hook reads them
+  from the session's transcript, after the place where it stopped the last
+  time, so it never sends a note twice. The Agents page shows a note in
+  smaller, quieter text than the turn's last message. It never sends a
+  subagent's words, and it never sends a push. When the session sends more
+  notes in one hour than PasserJack keeps, the page says how many it does not
+  show.
 - **A turn ends.** It sends the turn's last message at once, with the number
-  of background agents and background shells that still run. The text goes to
-  your own PasserJack account and shows on the Agents page. It never sends a
-  push.
+  of background agents and background shells that still run, after the notes
+  that no batch sent. The text goes to your own PasserJack account and shows
+  on the Agents page. It never sends a push.
 - **A minute after a turn ends.** When nothing happens in that minute (no
   prompt, no tool result, no new turn, no `/clear`) and no background agent
   runs, it says that the session waits for you. A background shell, for
@@ -416,12 +436,38 @@ watcher registered, with the credential that registered it:
   background task that ended). It says that the session works. A prompt or a
   question that waits stays open.
 
+### A form's answers come back to the session that made it
+
+From 0.8.0, when Claude makes a card that can hold a form (`create_item`,
+`publish_page`, or `put_part` of an HTML page), a hook adds this session's id
+to the call as `sessionId`. The hook sends nothing: the id goes to PasserJack
+in the call itself. The card then records this session as the session that
+made its form. A press of the form's submit button, and the answers on its
+links, then go to this session alone, never to another Claude Code session on
+the same computer. This is also true when you set a name under "Send form
+answers to" in Settings: a card that this session made does not use that name. The watcher's line for such a message says `for this
+session <id>`. A line that says `for session <first 8 characters>` is for
+another session.
+
+When this session ends (each start of Claude Code is a new session), no
+session gets a message for that card. The presses and the answers stay on the
+card: any session reads them with `read_form`.
+
+In auto mode, Claude Code can refuse a call whose input a hook changed. So in
+auto mode the hook refuses the call once and tells Claude the id, and Claude
+sends the call again with it. For five minutes after that, the hook lets a
+call without the id through unchanged. When Claude gives its own `sessionId`,
+the hook changes nothing.
+
 The hooks keep a small file of their own beside the watcher's file: a counter,
 the permission prompt that is up, and one entry for each prompt or question
 that waits. For a question, the entry also holds the random number that names
-its request on PasserJack, so that a later hook can close it. The file never
-holds a text, a key or a token. A second small file holds the versions of
-Claude Code that refused an answer, when there are any.
+its request on PasserJack, so that a later hook can close it. From 0.7.0 it
+also holds the path of the session's transcript and the place in it up to
+which the notes were sent, and when a hook last started the keeper. From
+0.8.0 it also holds when the hook last asked Claude for the session id. The file
+never holds a text, a key or a token. A second small file holds the versions
+of Claude Code that refused an answer, when there are any.
 
 The watcher tells the hooks which session it holds through a small file in
 `~/.config/passerjack/sessions/` (`%LOCALAPPDATA%\PasserJack\sessions\` on
@@ -429,12 +475,13 @@ Windows): the session id, the PasserJack address, the watcher's process id,
 and a hash that says which credential may get your answers to a prompt. The
 file never holds a key or a token. A hook never renews a sign-in: it uses
 the token the watcher keeps current, and skips one post when that token has
-run out.
+run out. When no watcher runs, the keeper writes this file and keeps the token
+current (see "Install").
 
 ### Do not send the turn's text
 
-To keep the turn's last message on this computer, set this before you start
-Claude Code:
+To keep the session's words on this computer (the turn's last message and the
+progress notes between its tool calls), set this before you start Claude Code:
 
 ```
 export PASSERJACK_SHARE_LAST_MESSAGE=0

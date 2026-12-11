@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * The plugin's hook command:
- * `node hook.mjs stop|permission|idle|tool|prompt|start|pretool|batch|request`,
+ * `node hook.mjs stop|permission|idle|tool|prompt|start|pretool|batch|request|maker`,
  * run by Claude Code (`hooks/hooks.json`; `tool` for both PostToolUse and
  * PostToolUseFailure, `pretool` for PreToolUse of a question only, `batch` for
  * PostToolBatch) with the hook's JSON on stdin: every
@@ -30,8 +30,19 @@
  * replay and end the connection). It uses the access token the watcher keeps
  * fresh, and a token that has run out means this one post is skipped.
  *
+ * THE PRESENCE KEEPER (0.7.0, #973i): with no live link, `start`, `prompt`
+ * and `stop` may start `watch.mjs --keep`, detached (`spawnKeeper`), which
+ * registers the session and keeps it on the Agents page when no monitor runs.
+ * THE PROGRESS NOTES (0.7.0, #974i): `batch` and `stop` send the turn's words
+ * between its tool calls, read from the transcript (`readTranscriptLines`).
+ *
+ * THE MAKER HOOK (0.8.0, #1039i): `maker` is PreToolUse of PasserJack's
+ * `create_item`, `publish_page` and `put_part`, the second SYNCHRONOUS hook.
+ * It adds this session's id as `sessionId` (`runMaker`), so a press on a card
+ * that this session made comes back to this session alone.
+ *
  * SILENT AND EXIT 0, ALWAYS: nothing is printed, whatever happens, except
- * the request hook's one decision, written as ONE JSON line, and the process
+ * the request hook's one decision or the maker hook's one answer, each written as ONE JSON line, and the process
  * exits only in that write's callback (an exit before a pipe write finished
  * could drop it). With `PASSERJACK_HOOK_DEBUG=1` a closed-word trace
  * (`trace.mjs`) says which step gave up: `no-link`, `no-token`, `no-remote`,
@@ -43,31 +54,73 @@
  * line, a note or a rule.
  */
 
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { authIdentity, hookBearer, loadAuth, remoteMark } from "./credentials.mjs";
-import { POLL_MARGIN_MS, POLL_TIMEOUT_MS, POLL_WAIT_S, POST_TIMEOUT_MS, runHook, SIGN_TICK_MS, TRANSCRIPT_TAIL_BYTES } from "./hook-core.mjs";
+import { POLL_MARGIN_MS, POLL_TIMEOUT_MS, POLL_WAIT_S, POST_TIMEOUT_MS, runHook, runProgress, SIGN_TICK_MS, TRANSCRIPT_TAIL_BYTES } from "./hook-core.mjs";
 import { childCommandsOf, childrenOf } from "./programs.mjs";
 import {
   addAnswersOff,
   claudeKey,
   linksDir,
+  liveKeeper,
   processAlive,
   readAnswersOff,
   readClaudeSession,
   readHookState,
   readLink,
+  readTranscriptLines,
   updateHookState,
 } from "./session-link.mjs";
-import { notClaudeCode } from "./hook-core.mjs";
+import { makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
-import { originAllowed } from "./watch-core.mjs";
+import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.6.0";
+const VERSION = "0.8.0";
+
+/** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
+const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");
+
+/**
+ * Start the presence keeper, detached: no shell (node by its absolute path,
+ * so the Windows shell that a monitor fails in plays no part), no window, no
+ * stdio, and the session's environment and folder (the keeper reads the
+ * folder's name and its git facts, as the watcher does). Answers its pid, or
+ * null when it could not start. It outlives this hook, and leaves when Claude
+ * Code ends.
+ */
+function spawnKeeper() {
+  try {
+    const child = spawn(process.execPath, [WATCHER, "--keep"], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: process.env,
+      cwd: process.cwd(),
+    });
+    child.on("error", () => {});
+    child.unref();
+    return child.pid ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Does this computer hold a credential that a keeper could register with?
+ * Any credential of the watch's origin, also an access token that ran out:
+ * the keeper renews it, a hook never does.
+ */
+function canRegister() {
+  const config = readConfig(process.env);
+  return config.ok ? loadAuth(process.env, config.origin) !== null : false;
+}
 
 /** The events `hooks/hooks.json` runs this file for. */
-const EVENTS = new Set(["stop", "permission", "idle", "tool", "prompt", "start", "pretool", "batch", "request"]);
+const EVENTS = new Set(["stop", "permission", "idle", "tool", "prompt", "start", "pretool", "batch", "request", "maker"]);
 /** A hook that SIGTERM stopped leaves by now: Claude Code kills it 1.4 s after the signal. */
 const STOP_CAP_MS = 1350;
 /** The most stdin read: a turn's last message can be long, and the rest is cut. */
@@ -330,7 +383,11 @@ async function main() {
     const seen = readHookState(dir, key);
     const wanted =
       seen?.calls.length || seen?.released.length || (event === "tool" ? seen?.pending || seen?.requests.length : seen?.requests.some((r) => r.ask));
-    if (!wanted) return null;
+    if (!wanted) {
+      // The progress notes need no stdin: the transcript is in the state (0.7.0).
+      if (event === "batch") await runProgress(hookDeps(dir, key));
+      return null;
+    }
   }
   let input = {};
   try {
@@ -340,7 +397,46 @@ async function main() {
     return null;
   }
   if (notClaudeCode(process.env, input)) return null;
-  const out = await runHook(event, input, {
+  if (event === "maker") return runMaker(input, dir, key);
+  const out = await runHook(event, input, hookDeps(dir, key));
+  // Only the request hook prints, and only a decision object.
+  return event === "request" && out && typeof out === "object" ? out : null;
+}
+
+/**
+ * THE MAKER HOOK (0.8.0, #1039i; `makerSessionDecision` in hook-core.mjs):
+ * PreToolUse of `create_item`, `publish_page` and `put_part`, SYNCHRONOUS. It
+ * adds this session's id as `sessionId`, so the card records this session as
+ * the maker of its form, or in auto mode asks the model once to send it. The
+ * stamp of an auto-mode ask is written under the state's lock first: a stamp
+ * that could not be written prints nothing, so a hook never asks twice in a
+ * row for want of a file.
+ */
+async function runMaker(input, dir, key) {
+  const link = readLink(dir, key, processAlive);
+  if (!link) {
+    trace(key ? "no-link" : "no-claude-pid");
+    return null;
+  }
+  const now = Date.now();
+  const decided = makerSessionDecision(input, link, { askedAt: readHookState(dir, key)?.makerAskedAt ?? null, now });
+  if (!decided) return null;
+  if (decided.ask) {
+    const stamped = await updateHookState(dir, key, (state) => {
+      state.makerAskedAt = now;
+      return true;
+    });
+    if (stamped !== true) return null;
+    trace("maker-asked");
+  } else {
+    trace("maker-added");
+  }
+  return decided.output;
+}
+
+/** What `runHook` and `runProgress` are given: the real clock, files, process table and network. */
+function hookDeps(dir, key) {
+  return {
     env: process.env,
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -379,13 +475,19 @@ async function main() {
     answersOff: () => readAnswersOff(dir),
     addAnswersOff: (version) => addAnswersOff(dir, version),
     onStop,
-  });
-  // Only the request hook prints, and only a decision object.
-  return event === "request" && out && typeof out === "object" ? out : null;
+    // The presence keeper (0.7.0, #973i, `ensureKeeper`): only with a Claude Code process to keep.
+    spawnKeeper: key ? spawnKeeper : null,
+    keeperAlive: () => liveKeeper(dir, key) !== null,
+    canRegister,
+    // The progress notes (0.7.0, #974i, `runProgress`).
+    readProgress: readTranscriptLines,
+  };
 }
 
 main().then(
   (decision) => {
+    // The request hook's decision and the maker hook's input, the two hooks
+    // that print (both SYNCHRONOUS in hooks.json).
     // ONE line, and the exit only once it is written: on a pipe, an exit
     // ahead of the write could drop the decision.
     if (decision) process.stdout.write(`${JSON.stringify(decision)}\n`, () => process.exit(0));

@@ -83,6 +83,22 @@
  *     that is gone left there (`flushQuestions`). The rules of the question
  *     itself are in `ask-core.mjs`.
  *
+ * THE PRESENCE KEEPER (0.7.0, #973i, `ensureKeeper`): `start`, `prompt` and
+ * `stop` look for a live link first. With none (the monitor was stopped, failed
+ * at launch, or never started), they start `watch.mjs --keep`, detached, at
+ * most once in `KEEPER_RESPAWN_MS`, and wait a little for its link. The keeper
+ * keeps the session on the Agents page; the hooks never register or renew a
+ * sign-in themselves.
+ *
+ * THE PROGRESS NOTES (0.7.0, #974i, `runProgress`): `batch` and `stop` send the
+ * text blocks that the turn wrote between its tool calls, read from the
+ * transcript after the offset in the hooks' state (`progress`), as ONE
+ * `progress` post for each sweep. Only main-thread assistant text with
+ * `stop_reason` `tool_use`: the turn's last text has `end_turn` and goes as
+ * `turn_ended`, and a subagent's text (`isSidechain`) stays out.
+ * `PASSERJACK_SHARE_LAST_MESSAGE=0` sends none, and the transcript is not
+ * opened.
+ *
  * SILENT ON EVERY FAILURE: nothing is ever printed (not the message, not a
  * question, not a credential), and the hook exits 0 whatever happened. The
  * one exception is the request hook's decision, ONE JSON object on stdout,
@@ -212,6 +228,20 @@ export const PASSERJACK_MCP_NAME = "passerjack";
  * (proven live: a `claude mcp add` server is `user`). A repository's
  * `.mcp.json` is `project` and never matches; any other value (the claude.ai
  * connector's is not proven) does not match either.
+ *
+ * THE MAKER HOOK DOES NOT USE THIS LIST (#1039i; the Fable review of lane t4,
+ * finding 6, which asked for the difference to be a decision): it matches the
+ * server by its name alone, from any source. Why: (1) the reporter's shape is
+ * a model key from a repository's `.mcp.json` (source `project`), a shape the
+ * mailbox rule names as legitimate (#780i), so this list would turn the hook
+ * off for the very sessions that #1039i fixes; no live run has proven which
+ * source each real install reports, so a list of sources could also miss one;
+ * (2) what the hook adds grants nothing: it gives a server named `passerjack`
+ * this session's id, a server-made uuid that acts only with an account
+ * credential, inside an input that server already gets whole. A reply-tool
+ * APPROVAL is different, because it presses Allow, so it keeps this list.
+ * Pinned by "adds the id for the passerjack server from every source" in
+ * `tests/unit/passerjack-plugin-hooks.test.ts`.
  */
 export const TRUSTED_MCP_SOURCES = Object.freeze(["user", "local"]);
 /**
@@ -857,6 +887,88 @@ export function denyOutput(note) {
   return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: denyMessage(note) } } };
 }
 
+/**
+ * THE SESSION THAT MADE A CARD'S FORM (0.8.0, #1039i): the PasserJack tools
+ * whose `sessionId` makes the card record this session as the maker of its
+ * form, so a press and the answers come back to THIS session and never to
+ * another session on the same key (`src/lib/form-route.ts`). `put_part`
+ * counts only for a page (`MAKER_PAGE_KINDS`, `isPagePart` on the server).
+ */
+export const MAKER_TOOLS = Object.freeze(["create_item", "publish_page", "put_part"]);
+/**
+ * In auto mode a changed input can be refused by the mode's own review
+ * (Claude Code's hooks reference, "PreToolUse updatedInput in auto mode"), and
+ * the input that then runs is the one that the model wrote. So in auto mode
+ * the hook refuses the call once, with the session id in the reason, and the
+ * model sends it again with the id; for this long after such a refusal it
+ * lets a call without the id through unchanged, so a model that does not
+ * take the hint is never held in a loop.
+ */
+export const MAKER_ASK_QUIET_MS = 5 * 60 * 1000;
+
+/** A part of `put_part` that can hold a form: kind html, or an HTML file. The server's `isPagePart`. */
+function isPagePartInput(args) {
+  if (args.kind === "html") return true;
+  if (args.kind !== "file") return false;
+  const type = typeof args.contentType === "string" ? args.contentType.split(";")[0].trim().toLowerCase() : "";
+  return type === "text/html" || (typeof args.name === "string" && /\.html?$/i.test(args.name));
+}
+
+/**
+ * What the `maker` hook (PreToolUse) prints for one call, or null for nothing
+ * (the call runs as the model wrote it). Pure: no clock, no file.
+ *   - Only a call of the user's own PasserJack server (`mcp__passerjack__<tool>`
+ *     with `mcp_server.name` passerjack; any source: the id grants nothing,
+ *     and that server already gets the call's whole input) to one of
+ *     `MAKER_TOOLS`, with an object input that names no `sessionId` (the
+ *     model's own id always wins), and for `put_part` only a page.
+ *   - Only with this session's link (`readLink`: the watcher's live session).
+ *   - Outside auto mode: the same input with `sessionId` added
+ *     (`updatedInput`, which replaces the whole input). No decision, so the
+ *     call takes the normal permission path.
+ *   - In auto mode: a `deny` whose reason gives the model the id to send
+ *     again, unless the hook already asked within `MAKER_ASK_QUIET_MS`
+ *     (`askedAt`), and then nothing. `ask: true` on the answer tells the
+ *     caller to stamp `makerAskedAt`.
+ *
+ * @param {Record<string, unknown>} input
+ * @param {{ sessionId: string } | null} link
+ * @param {{ askedAt: number | null, now: number }} clock
+ * @returns {{ output: Record<string, unknown>, ask: boolean } | null}
+ */
+export function makerSessionDecision(input, link, { askedAt, now }) {
+  if (!link || typeof link.sessionId !== "string") return null;
+  const name = input.tool_name;
+  const prefix = `mcp__${PASSERJACK_MCP_NAME}__`;
+  if (typeof name !== "string" || !name.startsWith(prefix)) return null;
+  const tool = name.slice(prefix.length);
+  if (!MAKER_TOOLS.includes(tool)) return null;
+  const server = /** @type {any} */ (input.mcp_server);
+  // By name only, from any source: the reason is beside `TRUSTED_MCP_SOURCES`.
+  if (!server || typeof server !== "object" || server.name !== PASSERJACK_MCP_NAME) return null;
+  const args = /** @type {any} */ (input.tool_input);
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  if (Object.hasOwn(args, "sessionId")) return null;
+  if (tool === "put_part" && !isPagePartInput(args)) return null;
+  const sessionId = link.sessionId.toLowerCase();
+  if (input.permission_mode === "auto") {
+    if (askedAt !== null && now - askedAt < MAKER_ASK_QUIET_MS) return null;
+    return {
+      ask: true,
+      output: {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason:
+            `PasserJack: send this ${tool} call again with sessionId "${sessionId}", the id of this session. ` +
+            "The card then records this session as the one that made its form, so a press and the answers come back here.",
+        },
+      },
+    };
+  }
+  return { ask: false, output: { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { ...args, sessionId } } } };
+}
+
 /** The decision a request hook prints for the owner's answer to a question (`ownerAnswer` made `updatedInput`). */
 export function answerOutput(updatedInput) {
   return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput } } };
@@ -968,6 +1080,7 @@ export async function runHook(event, input, deps) {
   try {
     const startedAt = deps.now();
     const transcript = typeof input.transcript_path === "string" ? input.transcript_path : null;
+    if (event === "start" || event === "prompt") await markProgress(deps, transcript);
 
     if (event === "start") {
       await deps.update((s) => {
@@ -982,6 +1095,8 @@ export async function runHook(event, input, deps) {
           endRequests(s, deps);
         }
       });
+      // Presence (0.7.0) AFTER the state: its wait must not hold back the reset.
+      await ensureKeeper(event, input, deps);
       await flushQuestions(deps);
       return null;
     }
@@ -994,6 +1109,7 @@ export async function runHook(event, input, deps) {
     }
 
     if (event === "batch") {
+      await runProgress(deps, transcript);
       // A "No" at the computer has no PostToolUse, so a released prompt can end here.
       if (deps.state()?.released?.length) {
         const calls = Array.isArray(input.tool_calls) ? input.tool_calls : [];
@@ -1024,6 +1140,8 @@ export async function runHook(event, input, deps) {
       // Before the state word: `working` closes every open ask of the session on
       // the server, and a question that has a better word must get it first.
       await flushQuestions(deps);
+      // Presence (0.7.0) after the state and before the post, which needs a live link.
+      await ensureKeeper(event, input, deps);
       const link = deps.link();
       if (!link) return null;
       // A turn that no person typed (0.6.0): the session works, and a prompt that is up stays up.
@@ -1086,15 +1204,14 @@ export async function runHook(event, input, deps) {
       return postPermission(deps, link, claimed);
     }
 
-    const link = deps.link();
-    if (!link) return null;
-
     if (event === "stop") {
       // The turn ended: a permission prompt that was up was answered (a denied
       // one runs no tool, so no PostToolUse clears it).
       // A request hook's entry goes too, but NOT while a background agent
       // runs: its prompt can still be up after the main turn ended, and its
       // hook must keep the owner's answer path.
+      // With no live link the session is not on the page yet: the keeper
+      // (0.7.0) is started AFTER this state is written, and the posts wait for it.
       const background = backgroundWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT);
       const busy = waitsOnWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT);
       const turn = await deps.update((s) => {
@@ -1104,6 +1221,15 @@ export async function runHook(event, input, deps) {
       });
       if (!busy) await releasedAnswered(deps, null);
       await flushQuestions(deps);
+      await ensureKeeper(event, input, deps);
+      const link = deps.link();
+      if (!link) {
+        // No session to post for: the range of notes is still taken, so it is never sent out of its turn.
+        await runProgress(deps, transcript);
+        return null;
+      }
+      // The notes of the turn that no batch sent yet go before its last words (0.7.0).
+      await runProgress(deps, transcript);
       // THE TURN'S WORDS, at once and at each turn end (0.6.0): before the gates
       // below, which decide only if the session waits for the person. Until
       // then, 92% of the turn-end texts never arrived.
@@ -1119,6 +1245,8 @@ export async function runHook(event, input, deps) {
       return (await deps.post(link, { state: "idle", ...lastMessageOf(input, deps.env) })) ? "idle" : null;
     }
 
+    const link = deps.link();
+    if (!link) return null;
     if (!transcript) return null;
 
     if (event === "permission") {
@@ -1693,6 +1821,170 @@ async function runRequest(input, deps, startedAt, transcript) {
   trace(answer.state === "allowed" ? "decided-allow" : "decided-deny", answer.scope === "session" ? "session" : "once");
   if (answer.state === "denied") return denyOutput(answer.note);
   return allowOutput(answer.scope === "session" && grant ? grant.apply : null);
+}
+
+// ---------------------------------------------------------------------------
+// THE PRESENCE KEEPER (0.7.0, #973i).
+
+/** A hook starts the keeper at most once in this time. */
+export const KEEPER_RESPAWN_MS = 60_000;
+/** How long `prompt` and `stop` wait for a keeper's link before they post. */
+export const KEEPER_LINK_WAIT_MS = 8000;
+/** How long the `start` of a NEW session waits for its monitor's link first: the monitor starts at the same time. */
+export const KEEPER_START_WAIT_MS = 15_000;
+/** The step of those waits. */
+const KEEPER_STEP_MS = 500;
+/** The events that look for presence: never `tool` or `batch`, which run for every tool call. */
+const KEEPER_EVENTS = new Set(["start", "prompt", "stop"]);
+
+/** Wait up to `ms` for a live link. Answers it, or null. */
+async function linkWithin(deps, ms) {
+  for (let left = ms; ; left -= KEEPER_STEP_MS) {
+    const link = deps.link();
+    if (link || left <= 0) return link;
+    await deps.sleep(KEEPER_STEP_MS);
+  }
+}
+
+/**
+ * KEEP THIS SESSION ON THE AGENTS PAGE (#973i). Until 0.7.0 presence lived only
+ * in the monitor: an agent's TaskStop, a monitor that failed at launch, and a
+ * session of the Agent SDK (no monitor at all) left the session off the page,
+ * while its hooks still ran every turn and found no link. Now `start`, `prompt`
+ * and `stop` start the presence keeper (`deps.spawnKeeper`, `watch.mjs --keep`)
+ * when no live process holds the link, Claude Code runs, and the computer has
+ * a credential (`deps.canRegister`: the keeper renews an access token that ran
+ * out, a hook never does). A keeper that runs is not started again
+ * (`deps.keeperAlive`), and a hook starts one at most once in
+ * `KEEPER_RESPAWN_MS` (`keeperAt`, under the state's lock, so two hooks that
+ * race start one). The `start` of a new session gives its monitor
+ * `KEEPER_START_WAIT_MS` first; `prompt` and `stop` wait up to
+ * `KEEPER_LINK_WAIT_MS` for the keeper's link, so their own post lands.
+ * Answers `started`, `running` or null. Never throws past its caller's catch.
+ */
+export async function ensureKeeper(event, input, deps) {
+  if (!KEEPER_EVENTS.has(event) || !deps.spawnKeeper) return null;
+  if (deps.link()) return null;
+  if (deps.claudeAlive && !deps.claudeAlive()) return null;
+  if (deps.canRegister && !deps.canRegister()) return null;
+  if (event === "start" && input.source === "startup" && (await linkWithin(deps, KEEPER_START_WAIT_MS))) return null;
+  const waitForLink = async () => {
+    if (event !== "start") await linkWithin(deps, KEEPER_LINK_WAIT_MS);
+  };
+  if (deps.keeperAlive?.()) {
+    await waitForLink();
+    return "running";
+  }
+  const now = deps.now();
+  const due = await deps.update((s) => {
+    if (s.keeperAt !== null && s.keeperAt !== undefined && now - s.keeperAt < KEEPER_RESPAWN_MS && now >= s.keeperAt) return false;
+    s.keeperAt = now;
+    return true;
+  });
+  if (!due) return null;
+  const pid = deps.spawnKeeper();
+  deps.trace?.("keeper", pid ? "started" : "not-started");
+  if (!pid) return null;
+  await waitForLink();
+  return "started";
+}
+
+// ---------------------------------------------------------------------------
+// THE PROGRESS NOTES (0.7.0, #974i).
+
+/** `PASSERJACK_SHARE_LAST_MESSAGE` is exactly `0`: the session's words stay on this computer. */
+function wordsShared(env) {
+  return env.PASSERJACK_SHARE_LAST_MESSAGE !== "0";
+}
+
+/**
+ * The text blocks of the transcript lines in `jsonl` that are progress notes:
+ * a main-thread assistant record (not `isSidechain`, not the `<synthetic>`
+ * model of an error line) whose message stopped for a tool call
+ * (`stop_reason` `tool_use`), with a text block that is not blank. Claude Code
+ * writes one block for each record (read off 2.1.336 transcripts, 2026-12-07).
+ * The turn's last text stops with `end_turn` and is `turn_ended`'s.
+ *
+ * @param {string[]} lines
+ * @returns {string[]}
+ */
+export function progressBlocks(lines) {
+  const out = [];
+  for (const line of lines) {
+    // Most lines are tool results: the parse is only for an assistant's text.
+    if (!line.includes('"assistant"') || !line.includes('"text"')) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!record || record.type !== "assistant" || record.isSidechain === true) continue;
+    const message = record.message;
+    if (!message || message.stop_reason !== "tool_use" || message.model === "<synthetic>" || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) out.push(block.text.trim());
+    }
+  }
+  return out;
+}
+
+/**
+ * The transcript's progress mark at a turn's start (`start`, `prompt`): where
+ * the next notes begin. A mark of another transcript (a `/clear`), a file that
+ * shrank, or no mark at all starts at the file's end, never at 0: a resume or
+ * a plugin reload must not send the whole transcript.
+ */
+async function markProgress(deps, transcript) {
+  if (!wordsShared(deps.env) || !transcript || !deps.size) return;
+  const size = deps.size(transcript);
+  if (size === null) return;
+  await deps.update((s) => {
+    const mark = s.progress;
+    if (!mark || mark.path !== transcript || size < mark.at) s.progress = { path: transcript, at: size };
+  });
+}
+
+/**
+ * SEND THE TURN'S WORDS BETWEEN ITS TOOL CALLS (`batch`, `stop`). The range from
+ * the mark to the transcript's last whole line is taken under the state's lock
+ * (`deps.readProgress`, a synchronous read in chunks with no cap: a range holds
+ * megabytes of tool results, and a cut would drop notes in silence), and the
+ * mark moves to its end before anything is posted, so two hooks never send one
+ * block twice and a failed post is not tried again (an older server answers
+ * 400). The blocks of one range go as ONE post, joined by a blank line. With
+ * no link the range is still taken: the notes of a session that nothing
+ * registers are not sent later out of their turn.
+ *
+ * @param {{ env: Record<string, string | undefined>, link: () => any, update: Function, readProgress?: (file: string, from: number) => { lines: string[], end: number } | null, request?: Function, trace?: Function }} deps
+ */
+export async function runProgress(deps, transcript = null) {
+  if (!wordsShared(deps.env) || !deps.readProgress) return null;
+  // Most batches find nothing new: they leave before the lock, and write nothing.
+  const seen = deps.state()?.progress ?? null;
+  const file = transcript ?? seen?.path ?? null;
+  if (!file || (seen?.path === file && deps.size && deps.size(file) === seen.at)) return null;
+  const blocks = await deps.update((s) => {
+    const mark = s.progress;
+    const file = transcript ?? mark?.path ?? null;
+    if (!file) return null;
+    if (!mark || mark.path !== file) {
+      // A transcript that this state never marked: start at its end.
+      const size = deps.size ? deps.size(file) : null;
+      if (size !== null) s.progress = { path: file, at: size };
+      return null;
+    }
+    const read = deps.readProgress(file, mark.at);
+    if (!read) return null;
+    s.progress = { path: file, at: read.end };
+    return progressBlocks(read.lines);
+  });
+  if (!blocks?.length) return null;
+  const link = deps.link();
+  if (!link || !deps.request) return null;
+  const { status } = await deps.request(link, { state: "progress", text: clipText(blocks.join("\n\n")) });
+  deps.trace?.("progress", status);
+  return status;
 }
 
 /** The turn's last message as a field, or no field: nothing to say, or `PASSERJACK_SHARE_LAST_MESSAGE` is exactly `0`. */
