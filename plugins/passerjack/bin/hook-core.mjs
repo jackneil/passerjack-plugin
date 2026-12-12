@@ -24,6 +24,18 @@
  *     session start (a `/clear`, a resume, a compaction) bumps it, so a late
  *     `idle` never overwrites the `working` of a turn that started inside the
  *     minute (the bridge's `waiterMayPost`, ported).
+ *   - A TURN THAT GOES ON AFTER ITS STOP (0.8.1, the review of #1059i): a Stop
+ *     hook that blocks (`/goal`'s "not yet met", any blocking Stop hook)
+ *     continues the turn with no UserPromptSubmit, and the server reads a
+ *     `turn_ended` as finished. So Stop writes its start time in the hooks'
+ *     state (`endedAt`), and the first PostToolBatch of the MAIN agent (no
+ *     `agent_id`) whose hook started after it posts `machine_turn` once
+ *     (`turnWentOn`). A batch of a subagent or a background agent says
+ *     nothing about the main turn. A batch that took the mark before the
+ *     Stop's own post landed leaves the mark null, and the Stop then posts
+ *     `machine_turn` again, so the last word that the server gets is the true
+ *     one. Until that first batch ends (the model's first call of the new
+ *     part of the turn, and its first tool), the page says that the turn ended.
  *   - Notification `permission_prompt`: a MARK in the hooks' state
  *     (`pending`), then the minute, then `waiting_permission` with the tool's
  *     NAME only (never its input), from the transcript's one pending tool
@@ -1109,6 +1121,8 @@ export async function runHook(event, input, deps) {
     }
 
     if (event === "batch") {
+      // First: a session that works must not read "finished" for one post longer.
+      const went = await turnWentOn(input, deps, startedAt);
       await runProgress(deps, transcript);
       // A "No" at the computer has no PostToolUse, so a released prompt can end here.
       if (deps.state()?.released?.length) {
@@ -1116,7 +1130,7 @@ export async function runHook(event, input, deps) {
         await releasedAnswered(deps, calls.map((c) => ({ id: callId(c?.tool_use_id), call: callDigestOf(deps, c?.tool_name, c?.tool_input) })));
       }
       await questionBatch(input, deps);
-      return null;
+      return went;
     }
 
     if (event === "prompt") {
@@ -1130,6 +1144,8 @@ export async function runHook(event, input, deps) {
       await deps.update((s) => {
         s.turn += 1;
         s.pending = null;
+        // The post below says that the session works: no batch says it again (0.8.1).
+        s.endedAt = null;
         if (typed) {
           s.requestTurn = (s.requestTurn ?? 0) + 1;
           endRequests(s, deps);
@@ -1217,6 +1233,9 @@ export async function runHook(event, input, deps) {
       const turn = await deps.update((s) => {
         s.pending = null;
         if (!busy) endRequests(s, deps);
+        // The mark of a turn that may go on (0.8.1, `turnWentOn`): set before
+        // any wait, so a batch of the turn that went on finds it.
+        s.endedAt = startedAt;
         return s.turn;
       });
       if (!busy) await releasedAnswered(deps, null);
@@ -1234,15 +1253,22 @@ export async function runHook(event, input, deps) {
       // below, which decide only if the session waits for the person. Until
       // then, 92% of the turn-end texts never arrived.
       await postTurnEnded(deps, link, lastMessageOf(input, deps.env), background);
-      if (busy || !transcript) return null;
+      // THE RACE (0.8.1): a batch of the turn that went on (or a prompt) took
+      // the mark while this post was on its way, and its own post can have
+      // landed BEFORE this `turn_ended`. Then the server reads finished, so the
+      // true word goes again. Only when this hook's own mark was written
+      // (`turn` is not null): an unread state file proves nothing.
+      let went = null;
+      if (turn !== null && deps.state()?.endedAt === null) went = (await deps.post(link, { state: "machine_turn" })) ? "machine_turn" : null;
+      if (busy || !transcript) return went;
       await deps.sleep(SETTLE_MS);
       const baseline = deps.size(transcript);
-      if (baseline === null) return null;
-      if (!(await stillAfterMinute(deps, transcript, baseline, startedAt))) return null;
+      if (baseline === null) return went;
+      if (!(await stillAfterMinute(deps, transcript, baseline, startedAt))) return went;
       // A prompt or a session start inside the minute: that turn's `working` stands.
-      if (turn !== null && deps.state()?.turn !== turn) return null;
+      if (turn !== null && deps.state()?.turn !== turn) return went;
       // The text again, for a server that does not know `turn_ended`. One that does writes no second entry for it.
-      return (await deps.post(link, { state: "idle", ...lastMessageOf(input, deps.env) })) ? "idle" : null;
+      return (await deps.post(link, { state: "idle", ...lastMessageOf(input, deps.env) })) ? "idle" : went;
     }
 
     const link = deps.link();
@@ -2013,6 +2039,35 @@ async function postTurnEnded(deps, link, words, background) {
     status = await post();
   }
   if (status < 200 || status >= 300) trace("turn-ended-dropped");
+}
+
+/**
+ * DID THE TURN GO ON AFTER ITS STOP? (0.8.1, the review of #1059i.) A Stop
+ * hook that blocks (`/goal`'s "not yet met"; Claude Code's `/goal` page, read
+ * on 2026-12-11: "Claude keeps working and takes the reason as guidance for
+ * the next turn")
+ * continues the turn with no UserPromptSubmit, so no prompt hook posts
+ * `working`. A tool batch of the MAIN agent whose hook started after the Stop
+ * hook started (`endedAt`) proves it, and posts `machine_turn` once (it closes
+ * no ask). A batch of a subagent or a background agent carries `agent_id`
+ * (Claude Code's hooks reference, "common input fields") and proves nothing
+ * about the main turn. The ended turn's own last batch started before the
+ * Stop, so it never takes the mark. The mark is taken under the state's lock,
+ * so two batches post once. Resolves to `machine_turn` when posted, else null.
+ */
+async function turnWentOn(input, deps, startedAt) {
+  if (fromAgent(input)) return null;
+  const seen = deps.state()?.endedAt;
+  if (typeof seen !== "number" || startedAt <= seen) return null;
+  const taken = await deps.update((s) => {
+    if (typeof s.endedAt !== "number" || startedAt <= s.endedAt) return false;
+    s.endedAt = null;
+    return true;
+  });
+  if (taken !== true) return null;
+  const link = deps.link();
+  if (!link) return null;
+  return (await deps.post(link, { state: "machine_turn" })) ? "machine_turn" : null;
 }
 
 /**

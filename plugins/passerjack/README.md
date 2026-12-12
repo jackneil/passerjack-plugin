@@ -435,6 +435,12 @@ watcher registered, with the credential that registered it:
 - **A turn starts with no prompt from you** (a line of this watcher, a
   background task that ended). It says that the session works. A prompt or a
   question that waits stays open.
+- **A turn continues after it ended** (0.8.1). A Stop hook can make Claude
+  continue a turn that ended, for example `/goal` when the goal is not met.
+  No prompt starts that work. So the first batch of tool calls of Claude
+  itself after the end of a turn says that the session works. A batch of a
+  subagent or a background agent does not. Until that batch ends, the Agents
+  page shows that the turn ended.
 
 ### A form's answers come back to the session that made it
 
@@ -465,7 +471,9 @@ that waits. For a question, the entry also holds the random number that names
 its request on PasserJack, so that a later hook can close it. From 0.7.0 it
 also holds the path of the session's transcript and the place in it up to
 which the notes were sent, and when a hook last started the keeper. From
-0.8.0 it also holds when the hook last asked Claude for the session id. The file
+0.8.0 it also holds when the hook last asked Claude for the session id. From
+0.8.1 it also holds when the last turn ended, until a batch of tool calls or a
+prompt says that the session works again. The file
 never holds a text, a key or a token. A second small file holds the versions
 of Claude Code that refused an answer, when there are any.
 

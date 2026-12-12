@@ -79,7 +79,7 @@ import { makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 
 /** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
 const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");
@@ -378,11 +378,15 @@ async function main() {
   // every one finds no permission mark, so it leaves before it reads or
   // parses its stdin (/dcr wave 2). `runHook` reads the mark again under its
   // lock when there is one. PostToolBatch carries every answer of its batch,
-  // and only a question's entry and a released prompt have a use for it.
+  // and only a question's entry, a released prompt and a Stop's mark of a
+  // turn that may go on (`endedAt`, 0.8.1: the batch must read `agent_id`)
+  // have a use for it.
   if (event === "tool" || event === "batch") {
     const seen = readHookState(dir, key);
     const wanted =
-      seen?.calls.length || seen?.released.length || (event === "tool" ? seen?.pending || seen?.requests.length : seen?.requests.some((r) => r.ask));
+      seen?.calls.length ||
+      seen?.released.length ||
+      (event === "tool" ? seen?.pending || seen?.requests.length : seen?.requests.some((r) => r.ask) || typeof seen?.endedAt === "number");
     if (!wanted) {
       // The progress notes need no stdin: the transcript is in the state (0.7.0).
       if (event === "batch") await runProgress(hookDeps(dir, key));

@@ -348,6 +348,12 @@ export function processAlive(pid) {
  *     closed on the server, so `key` can only say that the dialog got its
  *     answer. One goes at the end of its call, at a Stop with no live agent and
  *     at a typed prompt.
+ *   - `endedAt` (0.8.1, the review of #1059i): the start time of the Stop hook
+ *     that posts `turn_ended`, or null. The first tool batch of the MAIN agent
+ *     that started after it proves that the turn went on (a Stop hook's block),
+ *     posts `machine_turn` and sets it to null (`turnWentOn` in
+ *     `hook-core.mjs`). A prompt sets it to null too: its own post says that
+ *     the session works.
  */
 export function hookStatePath(dir, key) {
   return path.join(dir, `${key}.hooks.json`);
@@ -363,7 +369,7 @@ export function hookStatePath(dir, key) {
  * @typedef {{ pid: number, n: number }} ShellClaim
  * @typedef {{ key: string, toolUseId: string | null, call: string | null }} ReleasedMark
  * @typedef {{ path: string, at: number }} ProgressMark
- * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null }} HookState
+ * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null, endedAt: number | null }} HookState
  */
 
 /**
@@ -372,7 +378,7 @@ export function hookStatePath(dir, key) {
  * @returns {HookState}
  */
 export function newHookState() {
-  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null };
+  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null, endedAt: null };
 }
 
 /** The longest transcript path that the state keeps (a path past it gets no progress notes). */
@@ -490,6 +496,8 @@ export function parseHookState(value) {
   if (Number.isFinite(value.keeperAt) && value.keeperAt >= 0) out.keeperAt = value.keeperAt;
   // When the maker hook last asked for the session id in auto mode (0.8.0, #1039i).
   if (Number.isFinite(value.makerAskedAt) && value.makerAskedAt >= 0) out.makerAskedAt = value.makerAskedAt;
+  // The Stop whose turn_ended no tool batch answered yet (0.8.1, the review of #1059i).
+  if (Number.isSafeInteger(value.endedAt) && value.endedAt >= 0) out.endedAt = value.endedAt;
   const g = value.progress;
   if (
     g &&
