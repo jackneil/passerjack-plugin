@@ -36,6 +36,28 @@
  *     `machine_turn` again, so the last word that the server gets is the true
  *     one. Until that first batch ends (the model's first call of the new
  *     part of the turn, and its first tool), the page says that the turn ended.
+ *   - THE TWO OTHER ENDS OF A TURN (0.8.2, #1068i): StopFailure (`failure`,
+ *     an API error such as a usage or rate limit) and Interrupt
+ *     (`interrupt`, Esc) fire INSTEAD of a Stop, so until 0.8.2 such a turn
+ *     posted no `turn_ended` and the session stayed under "Working". Both
+ *     take the Stop's path: `turn_ended` at once, then `idle` after the quiet
+ *     minute. The words: a StopFailure posts ONE CLOSED SENTENCE for its
+ *     error type (`failureSentence`), never the API's own error string; an
+ *     interrupt posts none. Neither input carries `background_tasks`, so the
+ *     counts go as null (unknown), and the request entries of background
+ *     agents stay. THE INTERRUPT'S MINUTE IS NOT ITS OWN (the review of
+ *     #1068i): Claude Code ignores `async` on Interrupt, so a hook that
+ *     waited showed "running Interrupt hook" on the next turn's spinner for
+ *     the whole minute. It posts `turn_ended` and hands the minute to a
+ *     detached waiter (`deps.handOffIdle`, `runIdleWaiter`), which posts the
+ *     `idle` with the same gates.
+ *   - SessionEnd (0.8.2, #1045i, `end`): at a reason at which Claude Code
+ *     exits (`sessionEndsRow`), the hook starts the detached ender
+ *     (`runEnder`), which MARKS the session's row ended once Claude Code and
+ *     its watcher are gone and no live link names it. It deletes nothing.
+ *     Never at `/clear` or `/resume`. With the monitor, the link is gone by
+ *     then (Claude Code stops the monitor first), so the row is the one that
+ *     a hook kept in the hooks' state (`noteRow`, `row`).
  *   - Notification `permission_prompt`: a MARK in the hooks' state
  *     (`pending`), then the minute, then `waiting_permission` with the tool's
  *     NAME only (never its input), from the transcript's one pending tool
@@ -96,7 +118,8 @@
  *     itself are in `ask-core.mjs`.
  *
  * THE PRESENCE KEEPER (0.7.0, #973i, `ensureKeeper`): `start`, `prompt` and
- * `stop` look for a live link first. With none (the monitor was stopped, failed
+ * each end of a turn (`stop`, and from 0.8.2 `failure` and `interrupt`) look
+ * for a live link first. With none (the monitor was stopped, failed
  * at launch, or never started), they start `watch.mjs --keep`, detached, at
  * most once in `KEEPER_RESPAWN_MS`, and wait a little for its link. The keeper
  * keeps the session on the Agents page; the hooks never register or renew a
@@ -904,9 +927,12 @@ export function denyOutput(note) {
  * whose `sessionId` makes the card record this session as the maker of its
  * form, so a press and the answers come back to THIS session and never to
  * another session on the same key (`src/lib/form-route.ts`). `put_part`
- * counts only for a page (`MAKER_PAGE_KINDS`, `isPagePart` on the server).
+ * and `attach_file` count only for a page (`isPagePart` on the server);
+ * `create_upload_link` (0.8.2, #1044i) only for a link whose bytes can be a
+ * form: target `page`, or an HTML file or part (in a batch, any HTML part),
+ * never `vault` (`upload-link-mint.ts`).
  */
-export const MAKER_TOOLS = Object.freeze(["create_item", "publish_page", "put_part"]);
+export const MAKER_TOOLS = Object.freeze(["create_item", "publish_page", "put_part", "attach_file", "create_upload_link"]);
 /**
  * In auto mode a changed input can be refused by the mode's own review
  * (Claude Code's hooks reference, "PreToolUse updatedInput in auto mode"), and
@@ -918,12 +944,34 @@ export const MAKER_TOOLS = Object.freeze(["create_item", "publish_page", "put_pa
  */
 export const MAKER_ASK_QUIET_MS = 5 * 60 * 1000;
 
-/** A part of `put_part` that can hold a form: kind html, or an HTML file. The server's `isPagePart`. */
-function isPagePartInput(args) {
-  if (args.kind === "html") return true;
-  if (args.kind !== "file") return false;
-  const type = typeof args.contentType === "string" ? args.contentType.split(";")[0].trim().toLowerCase() : "";
-  return type === "text/html" || (typeof args.name === "string" && /\.html?$/i.test(args.name));
+/** Bytes that can hold a form: kind html, or an HTML file (its type, else its name). The server's `isPagePart`. */
+function isPagePartInput(kind, name, contentType) {
+  if (kind === "html") return true;
+  if (kind !== "file") return false;
+  const type = typeof contentType === "string" ? contentType.split(";")[0].trim().toLowerCase() : "";
+  return type === "text/html" || (typeof name === "string" && /\.html?$/i.test(name));
+}
+
+/**
+ * Whether this call's bytes can be a form, so its `sessionId` can name the
+ * maker: always for `create_item` and `publish_page`; for `put_part` a page
+ * part; for `attach_file` an HTML file; for `create_upload_link` a page link,
+ * or a file or part link of an HTML document (a batch: any of its parts),
+ * never a vault link. The same rules as the server's doors, so the hook adds
+ * the id only where the server reads it.
+ */
+function makerCallCanHoldForm(tool, args) {
+  if (tool === "put_part") return isPagePartInput(args.kind, args.name, args.contentType);
+  if (tool === "attach_file") return isPagePartInput("file", args.filename, args.contentType);
+  if (tool === "create_upload_link") {
+    if (args.target === "page") return true;
+    if (args.target === "vault") return false;
+    if (Array.isArray(args.parts)) {
+      return args.parts.some((part) => part !== null && typeof part === "object" && isPagePartInput("file", part.partName, part.contentType));
+    }
+    return isPagePartInput("file", args.target === "part" ? args.partName : args.filename, args.contentType);
+  }
+  return true;
 }
 
 /**
@@ -933,7 +981,7 @@ function isPagePartInput(args) {
  *     with `mcp_server.name` passerjack; any source: the id grants nothing,
  *     and that server already gets the call's whole input) to one of
  *     `MAKER_TOOLS`, with an object input that names no `sessionId` (the
- *     model's own id always wins), and for `put_part` only a page.
+ *     model's own id always wins), and only for bytes that can be a form (`makerCallCanHoldForm`).
  *   - Only with this session's link (`readLink`: the watcher's live session).
  *   - Outside auto mode: the same input with `sessionId` added
  *     (`updatedInput`, which replaces the whole input). No decision, so the
@@ -961,7 +1009,7 @@ export function makerSessionDecision(input, link, { askedAt, now }) {
   const args = /** @type {any} */ (input.tool_input);
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
   if (Object.hasOwn(args, "sessionId")) return null;
-  if (tool === "put_part" && !isPagePartInput(args)) return null;
+  if (!makerCallCanHoldForm(tool, args)) return null;
   const sessionId = link.sessionId.toLowerCase();
   if (input.permission_mode === "auto") {
     if (askedAt !== null && now - askedAt < MAKER_ASK_QUIET_MS) return null;
@@ -1047,8 +1095,85 @@ async function deferUntilMinute(deps, startedAt) {
 }
 
 /**
- * Run one hook. `event` is `stop`, `permission`, `idle`, `tool`, `prompt`,
- * `start`, `pretool`, `batch` or `request`; `input` is the parsed stdin.
+ * THE QUIET MINUTE AFTER A TURN'S END: settle, take the transcript's size,
+ * wait until a minute has passed since `startedAt`, and post `idle` with the
+ * turn's `words` only when the session did not move. A transcript that grew,
+ * a prompt or a session start inside the minute (`turn` moved), or unknown
+ * counts with a live request hook (`busy` null: `idle` resolves every open
+ * permission row of the session) post nothing. So does a Claude Code that is
+ * gone (`claudeAlive`): a session that exited does not wait for anybody. The
+ * Stop, the StopFailure and the interrupt's detached waiter (`runIdleWaiter`)
+ * share it. `link` is the link that the turn's end posted to; with none, the
+ * link is read when the minute is over (the waiter). Resolves to `idle` or
+ * null.
+ */
+async function idleAfterQuietMinute(deps, { link = null, transcript, startedAt, turn, busy, words }) {
+  await deps.sleep(SETTLE_MS);
+  const baseline = deps.size(transcript);
+  if (baseline === null) return null;
+  if (!(await stillAfterMinute(deps, transcript, baseline, startedAt))) return null;
+  // A prompt or a session start inside the minute: that turn's `working` stands.
+  if (turn !== null && deps.state()?.turn !== turn) return null;
+  // Unknown counts and a live request hook: a background agent's prompt is up, and `idle` would close its row.
+  if (busy === null && requestInCharge(deps.state(), deps.alive)) return null;
+  if (deps.claudeAlive && !deps.claudeAlive()) return null;
+  const target = link ?? deps.link();
+  if (!target) return null;
+  // The text again, for a server that does not know `turn_ended`. One that does writes no second entry for it.
+  return (await deps.post(target, { state: "idle", ...words })) ? "idle" : null;
+}
+
+/**
+ * The longest transcript path of a waiter's job: `PATH_MAX` on Linux (macOS
+ * opens 1024 at most), so a longer path names no file that the waiter could
+ * read, and the wait would post nothing anyway.
+ */
+const MAX_WAITER_PATH_CHARS = 4096;
+
+/**
+ * Is this a job of the interrupt's waiter (`runIdleWaiter`)? Version 1, the
+ * event `interrupt`, the hook's start time, its turn (or null), the
+ * transcript's path and unknown or no background work.
+ */
+function waiterJobOk(job) {
+  if (!job || typeof job !== "object" || job.v !== 1 || job.event !== "interrupt") return false;
+  if (!Number.isSafeInteger(job.startedAt) || job.startedAt <= 0) return false;
+  if (job.turn !== null && !(Number.isSafeInteger(job.turn) && job.turn >= 0)) return false;
+  if (job.busy !== null && job.busy !== false) return false;
+  return typeof job.transcript === "string" && job.transcript.length > 0 && job.transcript.length <= MAX_WAITER_PATH_CHARS;
+}
+
+/**
+ * THE INTERRUPT'S WAITER (0.8.2, the review of #1068i): `node hook.mjs
+ * waiter`, started detached by the Interrupt hook with the job on its stdin
+ * (`{ v: 1, event, startedAt, turn, transcript, busy }`), runs the quiet
+ * minute of that turn's end (`idleAfterQuietMinute`) with the interrupt's
+ * words (none). Resolves to `idle` or null. Never throws. A job that is not
+ * whole posts nothing.
+ */
+export async function runIdleWaiter(job, deps) {
+  try {
+    if (!waiterJobOk(job)) {
+      deps.trace?.("waiter", "bad-job");
+      return null;
+    }
+    const words = turnEndWords(job.event, {}, deps.env ?? {});
+    return await idleAfterQuietMinute(deps, { transcript: job.transcript, startedAt: job.startedAt, turn: job.turn, busy: job.busy, words });
+  } catch (err) {
+    try {
+      deps.trace?.("waiter-threw", err instanceof Error ? err.name : "error");
+    } catch {
+      // The trace is best effort.
+    }
+    return null;
+  }
+}
+
+/**
+ * Run one hook. `event` is `stop`, `failure`, `interrupt`, `permission`,
+ * `idle`, `tool`, `prompt`, `start`, `pretool`, `batch` or `request`; `input`
+ * is the parsed stdin. (`end`, SessionEnd, is `sessionEndsRow` and
+ * `runEnder`, not this.)
  * Resolves to the state word that was posted (`idle`, `waiting_permission`,
  * `working`, `machine_turn`) or null (a `turn_ended` is not answered); for
  * `request`, to the decision object to print, or null for no output. Never
@@ -1063,8 +1188,11 @@ async function deferUntilMinute(deps, startedAt) {
  * key, body)` (close and push; resolves to the status), `childCommands()`
  * (the children of Claude Code with their command lines, for the shell sign
  * only), `digest(text)` (sha256 hex of a call's text, `callText`) and
- * `trace(...words)`. The `tool` event uses `digest` too, and `stop` uses
- * `request` for `turn_ended`.
+ * `trace(...words)`. The `tool` event uses `digest` too, and each end of a
+ * turn (`stop`, `failure`, `interrupt`) uses `request` for `turn_ended` and
+ * `alive` for the request hooks that hold a row. `interrupt` also uses
+ * `handOffIdle(job)` when it is given (the detached waiter of its quiet
+ * minute, `runIdleWaiter`; resolves whether the waiter started).
  *
  * A question's own deps: `claudeSession()` (`readClaudeSession` in
  * `session-link.mjs`: Claude Code's file of this session, or null),
@@ -1072,7 +1200,7 @@ async function deferUntilMinute(deps, startedAt) {
  * answer), and `onStop(fn)` (run `fn` at SIGTERM; it answers false when the
  * process must go on to print).
  *
- * @param {"stop" | "permission" | "idle" | "tool" | "prompt" | "start" | "pretool" | "batch" | "request"} event
+ * @param {"stop" | "failure" | "interrupt" | "permission" | "idle" | "tool" | "prompt" | "start" | "pretool" | "batch" | "request"} event
  * @param {Record<string, unknown>} input
  * @param {{
  *   env: Record<string, string | undefined>,
@@ -1106,9 +1234,13 @@ export async function runHook(event, input, deps) {
           s.requestTurn = (s.requestTurn ?? 0) + 1;
           endRequests(s, deps);
         }
+        // A NEW Claude Code process (0.8.2, `noteRow`): a state file of an
+        // older process with the same id names no row of this one.
+        if (input.source === "startup" || input.source === "resume") s.row = null;
       });
       // Presence (0.7.0) AFTER the state: its wait must not hold back the reset.
       await ensureKeeper(event, input, deps);
+      await noteRow(deps, deps.link());
       await flushQuestions(deps);
       return null;
     }
@@ -1160,6 +1292,7 @@ export async function runHook(event, input, deps) {
       await ensureKeeper(event, input, deps);
       const link = deps.link();
       if (!link) return null;
+      await noteRow(deps, link);
       // A turn that no person typed (0.6.0): the session works, and a prompt that is up stays up.
       const state = typed ? "working" : "machine_turn";
       return (await deps.post(link, { state })) ? state : null;
@@ -1220,7 +1353,7 @@ export async function runHook(event, input, deps) {
       return postPermission(deps, link, claimed);
     }
 
-    if (event === "stop") {
+    if (TURN_END_EVENTS.has(event)) {
       // The turn ended: a permission prompt that was up was answered (a denied
       // one runs no tool, so no PostToolUse clears it).
       // A request hook's entry goes too, but NOT while a background agent
@@ -1228,17 +1361,26 @@ export async function runHook(event, input, deps) {
       // hook must keep the owner's answer path.
       // With no live link the session is not on the page yet: the keeper
       // (0.7.0) is started AFTER this state is written, and the posts wait for it.
-      const background = backgroundWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT);
-      const busy = waitsOnWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT);
+      // THE THREE ENDS OF A TURN (0.8.2, #1068i): `stop`, `failure`
+      // (StopFailure: an API error, a usage or rate limit) and `interrupt`
+      // (Interrupt: Esc, a denial, a rewind). The last two fire INSTEAD of a
+      // Stop and carry no `background_tasks` (Claude Code's hooks reference),
+      // so their counts are unknown (null): no request entry or released
+      // prompt goes then, and no `idle` goes while a live request hook holds a
+      // row (`idle` resolves every open permission row of the session).
+      const known = event === "stop" || Array.isArray(input.background_tasks);
+      const background = known ? backgroundWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT) : null;
+      const busy = known ? waitsOnWork(input.background_tasks, deps.env.CLAUDE_PLUGIN_ROOT) : null;
+      const words = turnEndWords(event, input, deps.env);
       const turn = await deps.update((s) => {
         s.pending = null;
-        if (!busy) endRequests(s, deps);
+        if (busy === false) endRequests(s, deps);
         // The mark of a turn that may go on (0.8.1, `turnWentOn`): set before
         // any wait, so a batch of the turn that went on finds it.
         s.endedAt = startedAt;
         return s.turn;
       });
-      if (!busy) await releasedAnswered(deps, null);
+      if (busy === false) await releasedAnswered(deps, null);
       await flushQuestions(deps);
       await ensureKeeper(event, input, deps);
       const link = deps.link();
@@ -1249,10 +1391,11 @@ export async function runHook(event, input, deps) {
       }
       // The notes of the turn that no batch sent yet go before its last words (0.7.0).
       await runProgress(deps, transcript);
+      await noteRow(deps, link);
       // THE TURN'S WORDS, at once and at each turn end (0.6.0): before the gates
       // below, which decide only if the session waits for the person. Until
       // then, 92% of the turn-end texts never arrived.
-      await postTurnEnded(deps, link, lastMessageOf(input, deps.env), background);
+      await postTurnEnded(deps, link, words, background);
       // THE RACE (0.8.1): a batch of the turn that went on (or a prompt) took
       // the mark while this post was on its way, and its own post can have
       // landed BEFORE this `turn_ended`. Then the server reads finished, so the
@@ -1260,15 +1403,17 @@ export async function runHook(event, input, deps) {
       // (`turn` is not null): an unread state file proves nothing.
       let went = null;
       if (turn !== null && deps.state()?.endedAt === null) went = (await deps.post(link, { state: "machine_turn" })) ? "machine_turn" : null;
-      if (busy || !transcript) return went;
-      await deps.sleep(SETTLE_MS);
-      const baseline = deps.size(transcript);
-      if (baseline === null) return went;
-      if (!(await stillAfterMinute(deps, transcript, baseline, startedAt))) return went;
-      // A prompt or a session start inside the minute: that turn's `working` stands.
-      if (turn !== null && deps.state()?.turn !== turn) return went;
-      // The text again, for a server that does not know `turn_ended`. One that does writes no second entry for it.
-      return (await deps.post(link, { state: "idle", ...lastMessageOf(input, deps.env) })) ? "idle" : went;
+      if (busy === true || !transcript) return went;
+      // THE INTERRUPT'S MINUTE (the review of #1068i): Claude Code ignores
+      // `async` on Interrupt, and a hook that waits here stays on the next
+      // turn's spinner ("running Interrupt hook · 10s"). A detached waiter
+      // waits instead; one that could not start leaves the wait here.
+      if (event === "interrupt" && deps.handOffIdle) {
+        const handed = await deps.handOffIdle({ event, startedAt, turn, transcript, busy });
+        deps.trace?.("waiter", handed ? "started" : "not-started");
+        if (handed) return went;
+      }
+      return (await idleAfterQuietMinute(deps, { link, transcript, startedAt, turn, busy, words })) ?? went;
     }
 
     const link = deps.link();
@@ -1860,8 +2005,12 @@ export const KEEPER_LINK_WAIT_MS = 8000;
 export const KEEPER_START_WAIT_MS = 15_000;
 /** The step of those waits. */
 const KEEPER_STEP_MS = 500;
-/** The events that look for presence: never `tool` or `batch`, which run for every tool call. */
-const KEEPER_EVENTS = new Set(["start", "prompt", "stop"]);
+/**
+ * The events that look for presence: never `tool` or `batch`, which run for
+ * every tool call. The two other ends of a turn (0.8.2) look as `stop` does,
+ * so their posts land too.
+ */
+const KEEPER_EVENTS = new Set(["start", "prompt", "stop", "failure", "interrupt"]);
 
 /** Wait up to `ms` for a live link. Answers it, or null. */
 async function linkWithin(deps, ms) {
@@ -1913,6 +2062,159 @@ export async function ensureKeeper(event, input, deps) {
   if (!pid) return null;
   await waitForLink();
   return "started";
+}
+
+// ---------------------------------------------------------------------------
+// THE END OF THE SESSION (0.8.2, #1045i).
+
+/**
+ * The SessionEnd reasons at which Claude Code EXITS (its hooks reference):
+ * `prompt_input_exit` (the person left at the prompt), `logout`, and `other`
+ * (every other exit). NOT `clear` or `resume`: at those the same Claude Code
+ * process goes on, and its watcher keeps the row (a `/clear` keeps the
+ * monitor's own row, #997i). A reason that this code does not know ends
+ * nothing. `hooks/hooks.json` names the same three as the SessionEnd matcher,
+ * so Claude Code does not even start the hook for the others.
+ */
+const ROW_ENDING_REASONS = new Set(["prompt_input_exit", "logout", "other"]);
+
+/** Does this SessionEnd end the session's row? Only for a reason at which Claude Code exits (`ROW_ENDING_REASONS`). */
+export function sessionEndsRow(input) {
+  return typeof input?.reason === "string" && ROW_ENDING_REASONS.has(input.reason);
+}
+
+/**
+ * KEEP THE ROW THAT THIS PROCESS HOLDS (0.8.2, the review of #1045i): the live
+ * link's session, origin and watcher go into the hooks' state (`row`, see
+ * `hookStatePath` in `session-link.mjs`), where the watcher's exit does not
+ * remove them. Claude Code stops the monitor about 1.4 s BEFORE it runs
+ * SessionEnd, and the watcher removes its link on its way out, so the
+ * SessionEnd hook found no link and ended nothing (walked on Claude Code
+ * 2.1.346 and 2.1.334). A session start, a prompt and each end of a turn call
+ * this with the link that they read; it takes the state's lock only when the
+ * row changed (the first time, a keeper that took the link over, a new row).
+ */
+async function noteRow(deps, link) {
+  if (!link || typeof link.sessionId !== "string" || typeof link.origin !== "string") return;
+  const seen = deps.state()?.row;
+  if (seen && seen.sessionId === link.sessionId && seen.origin === link.origin && seen.watcherPid === link.watcherPid) return;
+  await deps.update((s) => {
+    s.row = { sessionId: link.sessionId, origin: link.origin, watcherPid: link.watcherPid };
+  });
+}
+
+/** The ender looks this often whether Claude Code and the watcher are gone. */
+export const ENDER_STEP_MS = 250;
+/**
+ * The longest the ender waits for them: past Claude Code's own exit, and past
+ * the keeper's guard (`KEEPER_TICK_MS`, 3 s) and the watcher's way out
+ * (`END_TIMEOUT_MS`, 2 s), with room. A process that still runs then did not
+ * exit, and nothing is marked.
+ */
+export const ENDER_WAIT_MS = 15_000;
+
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A target the ender can act on: a session id, an http(s) origin, and two process ids. */
+function enderTargetOk(target) {
+  if (!target || typeof target !== "object") return false;
+  if (typeof target.sessionId !== "string" || !SESSION_ID_RE.test(target.sessionId)) return false;
+  if (!Number.isSafeInteger(target.watcherPid) || target.watcherPid <= 0) return false;
+  if (!Number.isSafeInteger(target.claudePid) || target.claudePid <= 0) return false;
+  try {
+    const url = new URL(String(target.origin));
+    return url.protocol === "https:" || url.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * MARK THE ROW OF A SESSION THAT EXITED (0.8.2, #1045i; option (b) of the
+ * release 29 review). The SessionEnd hook starts this, detached (`hook.mjs
+ * ender`), with the row of this Claude Code process: the live link (the
+ * keeper's), else the row that a hook kept (`noteRow`; the monitor is stopped
+ * BEFORE SessionEnd runs, and its link goes with it). It leaves at once: the
+ * budget of a plugin's SessionEnd hooks is 1.5 s, and Claude Code waits for
+ * it before it exits. The ender waits until Claude Code (`claudePid`) AND the
+ * process that held the link (`watcherPid`, a monitor or the keeper) are gone,
+ * at most `ENDER_WAIT_MS`: a watcher that still runs registers the row again
+ * at its next connect, and a registration clears the mark. When either one
+ * still runs at the deadline, Claude Code did not exit (a reason that this
+ * code reads wrong), and nothing is marked. THEN, BEFORE EACH TRY, it looks
+ * for a live link of ANY process that names the session (`deps.linked`,
+ * `sessionLinked` in `session-link.mjs`): `claude --continue` started at the
+ * exit registers the SAME row (`sessionClientId`), and a mark after that
+ * registration would stand on a live session. With one, nothing is marked
+ * (`ender relinked`). Else it sends `POST /api/sessions/<id>/end` with the
+ * watcher's credential (`deps.mark`). One more try after a status that a
+ * later try can fix; a 404 (no such row, another credential registered it,
+ * or a server from before release 29, which has no such door) is the end.
+ * Resolves to the last status, or null when nothing more was sent. Never
+ * throws. Silent: a closed-word trace only.
+ *
+ * WHAT THE MARK DOES (`markSessionEnded` on the server): NOTHING IS DELETED.
+ * The row, its Agents page thread and any owner message that it did not read
+ * stay for the day after its last sign of life, as before 0.8.2. The marked
+ * session is not live, `sessionStanding` reads it as `ended`, so a form press
+ * on a card of this session says that the press is kept on the card
+ * (#1039i), and the Agents page lists it under Quiet with "Claude Code
+ * exited.". A registration of the same session (a resume) CLEARS the mark,
+ * and nothing else does, so a race with a resume costs nothing: a resume that
+ * registers after the mark clears it, and the look above keeps a mark from
+ * landing after a resume whose link is there. A resume whose registration
+ * reaches the server in the moment between the look and the mark, before its
+ * link is written, registers ONCE more `RESUME_SETTLE_MS` (12 s) later
+ * (`Presence.settleLater` in `watch.mjs`, for a registration that came back
+ * to an old row). This request stops at `POST_TIMEOUT_MS` (10 s), so its mark
+ * has landed by then, and that registration clears it: such a resume reads as
+ * ended for at most 12 s. Nothing is lost. THE RULE "THE ROW OUTLIVES THE
+ * WATCHER" holds again in full: no part
+ * of the plugin deletes a row (the review of release 29 took the delete back,
+ * because it took the thread and an unread owner message seconds after an
+ * exit).
+ *
+ * @param {{ sessionId: string, origin: string, watcherPid: number, claudePid: number }} target
+ * @param {{ now: () => number, sleep: (ms: number) => Promise<void>, alive: (pid: number) => boolean, mark: (link: { sessionId: string, origin: string }) => Promise<number>, linked: (sessionId: string) => boolean, trace?: (...words: unknown[]) => void }} deps
+ */
+export async function runEnder(target, deps) {
+  try {
+    if (!enderTargetOk(target)) {
+      deps.trace?.("ender", "bad-target");
+      return null;
+    }
+    const deadline = deps.now() + ENDER_WAIT_MS;
+    while (deps.alive(target.claudePid) || deps.alive(target.watcherPid)) {
+      if (deps.now() >= deadline) {
+        deps.trace?.("ender", "kept");
+        return null;
+      }
+      await deps.sleep(ENDER_STEP_MS);
+    }
+    const link = { sessionId: target.sessionId.toLowerCase(), origin: target.origin };
+    /** One try, unless a live link names the session now: then null. */
+    const tryMark = async () => {
+      if (deps.linked(link.sessionId)) {
+        deps.trace?.("ender", "relinked");
+        return null;
+      }
+      return deps.mark(link);
+    };
+    let status = await tryMark();
+    if (status !== null && transientStatus(status)) {
+      await deps.sleep(TURN_ENDED_RETRY_MS);
+      status = await tryMark();
+    }
+    if (status !== null) deps.trace?.("ender", status);
+    return status;
+  } catch (err) {
+    try {
+      deps.trace?.("ender-threw", err instanceof Error ? err.name : "error");
+    } catch {
+      // The trace is best effort.
+    }
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,6 +2319,58 @@ export async function runProgress(deps, transcript = null) {
 function lastMessageOf(input, env) {
   const text = input.last_assistant_message;
   return env.PASSERJACK_SHARE_LAST_MESSAGE !== "0" && typeof text === "string" && text.trim() ? { lastMessage: clipText(text) } : {};
+}
+
+/**
+ * The events whose hook ends a turn (0.8.2, #1068i): `stop` (Stop),
+ * `failure` (StopFailure, Claude Code 2.1.78 and later: the turn ended on an
+ * API error) and `interrupt` (Interrupt, 2.1.335 and later: Esc, a denial, a
+ * rewind, another session's stop). Claude Code fires exactly one of them for
+ * a turn (its hooks reference: Stop "does not run if the stoppage occurred due
+ * to a user interrupt", and StopFailure "runs instead of Stop").
+ */
+export const TURN_END_EVENTS = new Set(["stop", "failure", "interrupt"]);
+
+/** The sentence of a StopFailure whose error type has none of its own. */
+export const STOP_FAILURE_SENTENCE = "Stopped: an API error.";
+
+/**
+ * THE WORDS OF A TURN THAT AN API ERROR ENDED (0.8.2, #1068i): ONE CLOSED
+ * SENTENCE FOR EACH ERROR TYPE, never the API's own words. StopFailure's
+ * `last_assistant_message` is the error string itself ("API Error: Rate limit
+ * reached"), and `error_details` is free text ("429 Too Many Requests"), so
+ * neither is ever sent. THE LEAD'S READING of #1068i ("post it as the turn's
+ * words or a fixed sentence, by the owner's word"): a fixed sentence by the
+ * type, the lead's two ("Stopped: a usage or rate limit.", "Stopped: an API
+ * error.") and three more of the builder's for the types that ask the person
+ * for something other than a wait. The types are the hooks reference's list.
+ */
+const STOP_FAILURE_WORDS = Object.freeze({
+  rate_limit: "Stopped: a usage or rate limit.",
+  authentication_failed: "Stopped: a sign-in error of Claude Code.",
+  oauth_org_not_allowed: "Stopped: a sign-in error of Claude Code.",
+  cloud_credential_error: "Stopped: a sign-in error of Claude Code.",
+  billing_error: "Stopped: a billing or account error.",
+  account_on_hold: "Stopped: a billing or account error.",
+  server_error: "Stopped: an API server error.",
+});
+
+/** The closed sentence of a StopFailure's `error` type (`STOP_FAILURE_WORDS`), else `STOP_FAILURE_SENTENCE`. */
+export function failureSentence(error) {
+  return typeof error === "string" && Object.hasOwn(STOP_FAILURE_WORDS, error) ? STOP_FAILURE_WORDS[error] : STOP_FAILURE_SENTENCE;
+}
+
+/**
+ * The words of a turn's end, as a field or none: a Stop's last message (the
+ * session's own words, under `PASSERJACK_SHARE_LAST_MESSAGE`); a StopFailure's
+ * closed sentence, which is a fact of the plugin and not the session's words,
+ * so it goes with the switch off too (THE BUILDER'S READING); an interrupt's
+ * none (#1068i: "for `Interrupt` post no words").
+ */
+function turnEndWords(event, input, env) {
+  if (event === "failure") return { lastMessage: failureSentence(input.error) };
+  if (event === "interrupt") return {};
+  return lastMessageOf(input, env);
 }
 
 /**

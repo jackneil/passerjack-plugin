@@ -313,6 +313,29 @@ export function keeperBeatMs(env) {
 }
 
 /**
+ * THE SECOND REGISTRATION OF A RESUME (0.8.2, #1045i, the review of release
+ * 29). The ender of a Claude Code that exited looks for a live link that names
+ * its row, and marks the row ended only when it finds none (`runEnder` in
+ * `hook-core.mjs`). A resume registers the SAME row, which clears the mark, and
+ * then writes its link. When the ender's look comes between those two steps,
+ * its mark lands after the registration and stays. So a watch whose
+ * registration came back to an old row (the server's 200, not the 201 of a new
+ * row) registers ONCE more, `RESUME_SETTLE_MS` after it. By then the ender
+ * sees the link at each look, and a mark that it sent before the link was
+ * written has landed: the ender's request stops at `POST_TIMEOUT_MS` (10 s) in
+ * `hook-core.mjs`, which a unit test holds below this number.
+ */
+export const RESUME_SETTLE_MS = 12_000;
+/** The shortest wait that `PASSERJACK_RESUME_SETTLE_MS` may ask (a test seam: it can only make the wait shorter). */
+export const RESUME_SETTLE_MIN_MS = 500;
+
+/** The wait before the second registration: `RESUME_SETTLE_MS`, or a shorter one from `PASSERJACK_RESUME_SETTLE_MS` inside its bounds. */
+export function resumeSettleMs(env) {
+  const asked = Number(env?.PASSERJACK_RESUME_SETTLE_MS);
+  return Number.isInteger(asked) && asked >= RESUME_SETTLE_MIN_MS && asked <= RESUME_SETTLE_MS ? asked : RESUME_SETTLE_MS;
+}
+
+/**
  * The Claude Code process id this process runs under (`CLAUDE_PID`), or null
  * when the environment does not say. It is the key that links the watcher to
  * the plugin's hooks of the same session (`session-link.mjs`): a monitor and a

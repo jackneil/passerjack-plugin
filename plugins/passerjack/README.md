@@ -135,7 +135,7 @@ All settings are optional. The watcher reads them from the environment.
 | `PASSERJACK_WATCH_TAG` | `claude` | Items you tag with this wake the session. Set it to an empty value to turn items off. |
 | `PASSERJACK_WATCH_NAME` | unset | Adds a mailbox: messages sent to this name (`desk`, `laptop`) wake the session too, and the session is listed under this name. Without it the session still hears messages sent by hints, and Claude can give the session a name while it runs (see "Give the session a name"). When it is set, the watcher puts this name back each time it reconnects. |
 | `PASSERJACK_HELPER` | on (macOS and Linux) | The sessions on this computer that use one sign-in share one connection to PasserJack (see "Several sessions on one computer"). Exactly `0` makes each session on this computer hold its own connection. On Windows, each session always holds its own connection. |
-| `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send the session's words to your Agents page: the last message of each turn when the turn ends, and (from 0.7.0) the words that Claude writes between its tool calls while it works. Exactly `0` turns both off on this computer: the page still shows that the turn ended and that the session waits for you, with no text (see "The Agents page"). |
+| `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send the session's words to your Agents page: the last message of each turn when the turn ends, and (from 0.7.0) the words that Claude writes between its tool calls while it works. Exactly `0` turns both off on this computer: the page still shows that the turn ended and that the session waits for you, with no text (see "The Agents page"). From 0.8.2, the fixed sentence for an API error (for example "Stopped: a usage or rate limit.") still goes: it is not the session's words. |
 | `PASSERJACK_SHARE_QUESTIONS` | on | The hooks send a question that Claude asks you, with its options, to your Agents page, and you can answer it there. Exactly `0` turns that off on this computer: the page shows only that Claude asks you a question (see "Answer a question from PasserJack"). |
 | `PASSERJACK_ORIGIN` | `https://passerjack.com` | Only for a local development server: `https://passerjack.com` or a localhost address, nothing else, so a project's settings cannot point your key somewhere else. The saved sign-in is used only for the origin it was made on. |
 
@@ -388,13 +388,19 @@ and each time the saved sign-in changes.
 
 ### What the hooks send, and where
 
-The plugin has hooks for nine events of Claude Code (`hooks/hooks.json`). Each
-one runs in the background, prints nothing, and exits with no error whatever
-happens, except two. The hook for a permission prompt or a question runs in
-the foreground: it prints only your answer from the Agents page, and prints
-nothing on every other path. From 0.8.0, the hook for PasserJack's
-`create_item`, `publish_page` and `put_part` also runs in the foreground (see
-"A form's answers come back to the session that made it"). A hook that sends something sends small requests
+The plugin has hooks for twelve events of Claude Code (`hooks/hooks.json`).
+Each one prints nothing and exits with no error whatever happens, except two.
+Most of them run in the background. The hook for a permission prompt or a
+question runs in the foreground: it prints only your answer from the Agents
+page, and prints nothing on every other path. From 0.8.0, the hook for
+PasserJack's `create_item`, `publish_page` and `put_part` also runs in the
+foreground (see "A form's answers come back to the session that made it"),
+and from 0.8.2 for `attach_file` and `create_upload_link` too.
+From 0.8.2, the hook for Esc sends that the turn ended and stops at once.
+Claude Code shows a hook for Esc on its spinner while the hook runs, so a
+small process that the hook starts waits for the quiet minute instead. The
+hook at the exit of Claude Code runs in the foreground for a very short time:
+it only starts a small process, and then it stops. A hook that sends something sends small requests
 to `POST /api/sessions/<id>/state` on PasserJack (and, for a permission prompt
 or a question, `/api/sessions/<id>/permissions/...`), for the session that this
 watcher registered, with the credential that registered it:
@@ -435,6 +441,30 @@ watcher registered, with the credential that registered it:
 - **A turn starts with no prompt from you** (a line of this watcher, a
   background task that ended). It says that the session works. A prompt or a
   question that waits stays open.
+- **A turn ends on an error, or you stop it** (0.8.2). A usage limit, a
+  rate limit or another error of the API can end a turn. Esc can end a turn
+  too. Claude Code then runs no hook for the end of a turn, so until 0.8.2 the
+  Agents page said that the session worked. Now the plugin sends that the turn
+  ended, as for a normal end, and after a quiet minute that the session waits
+  for you. For an error of the API it sends one fixed sentence for the type of
+  the error, for example "Stopped: a usage or rate limit.". It never sends the
+  error text of the API. For Esc it sends no words. Claude Code before 2.1.335
+  does not know the event for Esc: it ignores that one hook and loads all the
+  others.
+- **Claude Code exits** (0.8.2). When you exit Claude Code, a hook starts a
+  small process and stops. That process waits until Claude Code and the
+  watcher stop, and then marks this session on PasserJack as ended
+  (`POST /api/sessions/<id>/end`). The mark deletes nothing: the session and
+  its Agents page conversation stay, with any message from you that it did
+  not read yet. The Agents page shows the session under Quiet with "Claude
+  Code exited.", and a press on a form that this session made stays on the
+  card and goes to no session. When you start Claude Code again in the same
+  conversation (a resume), the watcher comes back to the same session and the
+  mark goes. If the mark comes at the same time as the resume, the watcher
+  registers the session again 12 seconds later, and that removes the mark.
+  Nothing is marked at `/clear` or `/resume`: the same Claude Code goes on.
+  Nothing is marked when another Claude Code already uses this session again
+  (you started `claude --continue` at once). See "Who can see this session".
 - **A turn continues after it ended** (0.8.1). A Stop hook can make Claude
   continue a turn that ended, for example `/goal` when the goal is not met.
   No prompt starts that work. So the first batch of tool calls of Claude
@@ -446,7 +476,9 @@ watcher registered, with the credential that registered it:
 
 From 0.8.0, when Claude makes a card that can hold a form (`create_item`,
 `publish_page`, or `put_part` of an HTML page), a hook adds this session's id
-to the call as `sessionId`. The hook sends nothing: the id goes to PasserJack
+to the call as `sessionId`. From 0.8.2 the hook does the same for
+`attach_file` of an HTML file and for `create_upload_link` of a page, or of an
+HTML file or part (never a vault link). The hook sends nothing: the id goes to PasserJack
 in the call itself. The card then records this session as the session that
 made its form. A press of the form's submit button, and the answers on its
 links, then go to this session alone, never to another Claude Code session on
@@ -456,7 +488,8 @@ session <id>`. A line that says `for session <first 8 characters>` is for
 another session.
 
 When this session ends (each start of Claude Code is a new session), no
-session gets a message for that card. The presses and the answers stay on the
+session gets a message for that card. From 0.8.2 this is true as soon as you
+exit Claude Code. The presses and the answers stay on the
 card: any session reads them with `read_form`.
 
 In auto mode, Claude Code can refuse a call whose input a hook changed. So in
@@ -525,13 +558,16 @@ never sent anywhere but the request header.
 
 The listing stays current while the watcher is connected. When Claude Code
 closes, the session goes quiet and drops off the list of live sessions within
-ten minutes. The watcher never deletes the session: its Agents page
-conversation stays, with any message from you that it did not read yet, and
-the session expires a day after its last sign of life. When you start Claude
-Code again in the same conversation (a resume), the watcher comes back to the
-same session, so a message that you sent meanwhile still reaches it. If
-registering fails for any reason, the watcher prints nothing about it and
-keeps watching.
+ten minutes. When you exit Claude Code (from 0.8.2), the plugin marks the
+session as ended, so it drops off at once. The plugin never deletes the
+session: its Agents page conversation stays, with any message from you that
+it did not read yet, and the session expires a day after its last sign of
+life. When you start Claude Code again in the same conversation (a resume),
+the watcher comes back to the same session, so a message that you sent
+meanwhile still reaches it, and the mark goes. Two Claude Code processes that
+run on one conversation at the same time (a second terminal) get one session
+each. If registering fails for any reason, the watcher prints nothing about it
+and keeps watching.
 
 ## Several sessions on one computer
 

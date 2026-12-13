@@ -1,14 +1,37 @@
 #!/usr/bin/env node
 /**
  * The plugin's hook command:
- * `node hook.mjs stop|permission|idle|tool|prompt|start|pretool|batch|request|maker`,
+ * `node hook.mjs stop|failure|interrupt|end|permission|idle|tool|prompt|start|pretool|batch|request|maker`,
  * run by Claude Code (`hooks/hooks.json`; `tool` for both PostToolUse and
  * PostToolUseFailure, `pretool` for PreToolUse of a question only, `batch` for
- * PostToolBatch) with the hook's JSON on stdin: every
+ * PostToolBatch, `failure` for StopFailure, `interrupt` for Interrupt and
+ * `end` for SessionEnd) with the hook's JSON on stdin: every
  * event as an ASYNC hook, except `request` (PermissionRequest), the one
  * SYNCHRONOUS hook, which may print a decision. The decisions are
  * `hook-core.mjs`; this file gives them the real clock, the real transcript,
  * the hooks' state file, the process table and the network.
+ *
+ * THE END OF THE SESSION (0.8.2, #1045i): `end` (SessionEnd, synchronous,
+ * prints nothing), at a reason at which Claude Code exits, takes this
+ * process's row: the live link, else the row that a hook kept in the hooks'
+ * state (`row`; Claude Code stops the monitor BEFORE it runs SessionEnd, and
+ * the watcher removes its link on its way out). It starts
+ * `node hook.mjs ender <session id> <origin> <watcher pid>` detached
+ * (`spawnEnder`) and leaves at once. The ender (`runEnder`) waits until
+ * Claude Code and the watcher are gone, looks for a live link of any process
+ * that names the session (`sessionLinked`: a `claude --continue` registers
+ * the same row), and only with none sends `POST /api/sessions/<id>/end` with
+ * the watcher's credential: a MARK that the session ended, which deletes
+ * nothing and which a resume's registration clears. Its arguments are ids
+ * and an address, never a credential: the ender reads the credential as each
+ * hook does.
+ *
+ * THE INTERRUPT'S WAITER (0.8.2, the review of #1068i): Claude Code ignores
+ * `async` on Interrupt and shows a running Interrupt hook on the next turn's
+ * spinner. So `interrupt` posts `turn_ended` and starts `node hook.mjs
+ * waiter` detached (`spawnWaiter`), with its job on the waiter's stdin (the
+ * start time, the turn, the transcript's path; never a command line), and
+ * leaves. The waiter (`runIdleWaiter`) posts `idle` after the quiet minute.
  *
  * WHERE IT POSTS: `POST /api/sessions/<id>/state` on the origin the watcher
  * registered with, for the session the watcher holds (`session-link.mjs`).
@@ -60,7 +83,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { authIdentity, hookBearer, loadAuth, remoteMark } from "./credentials.mjs";
-import { POLL_MARGIN_MS, POLL_TIMEOUT_MS, POLL_WAIT_S, POST_TIMEOUT_MS, runHook, runProgress, SIGN_TICK_MS, TRANSCRIPT_TAIL_BYTES } from "./hook-core.mjs";
+import {
+  POLL_MARGIN_MS,
+  POLL_TIMEOUT_MS,
+  POLL_WAIT_S,
+  POST_TIMEOUT_MS,
+  runEnder,
+  runHook,
+  runIdleWaiter,
+  runProgress,
+  sessionEndsRow,
+  SIGN_TICK_MS,
+  TRANSCRIPT_TAIL_BYTES,
+} from "./hook-core.mjs";
 import { childCommandsOf, childrenOf } from "./programs.mjs";
 import {
   addAnswersOff,
@@ -73,16 +108,19 @@ import {
   readHookState,
   readLink,
   readTranscriptLines,
+  sessionLinked,
   updateHookState,
 } from "./session-link.mjs";
 import { makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.8.1";
+const VERSION = "0.8.2";
 
 /** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
 const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");
+/** The ender (0.8.2, #1045i) is this file, run with `ender`. */
+const HOOK_FILE = fileURLToPath(import.meta.url);
 
 /**
  * Start the presence keeper, detached: no shell (node by its absolute path,
@@ -110,6 +148,137 @@ function spawnKeeper() {
 }
 
 /**
+ * Start the ender (0.8.2, #1045i), detached in the same way as the keeper: it
+ * outlives this hook and Claude Code, and waits for both Claude Code and the
+ * watcher to leave (`runEnder`). Its arguments are the link's session id,
+ * origin and watcher pid, read now: the watcher removes the link on its way
+ * out. Answers its pid, or null.
+ */
+function spawnEnder(link) {
+  try {
+    const child = spawn(process.execPath, [HOOK_FILE, "ender", link.sessionId, link.origin, String(link.watcherPid)], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: process.env,
+      cwd: process.cwd(),
+    });
+    child.on("error", () => {});
+    child.unref();
+    return child.pid ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * THE SESSIONEND HOOK (0.8.2, #1045i): at a reason at which Claude Code exits,
+ * start the ender for the row of this Claude Code process: the live link (the
+ * keeper's), else the row that a hook kept in the hooks' state (the review of
+ * #1045i: Claude Code stops the monitor BEFORE it runs SessionEnd, and the
+ * watcher removes its link on its way out). Nothing for `/clear` or
+ * `/resume`, with no row, or with no Claude Code process id. Prints nothing.
+ */
+function runEnd(input, dir, key) {
+  if (!sessionEndsRow(input)) {
+    trace("end-skipped");
+    return null;
+  }
+  if (!key) {
+    trace("no-claude-pid");
+    return null;
+  }
+  const live = readLink(dir, key, processAlive);
+  const row = live ?? readHookState(dir, key)?.row ?? null;
+  if (!row) {
+    trace("no-row");
+    return null;
+  }
+  trace("ender", spawnEnder(row) ? "started" : "not-started", live ? "link" : "row");
+  return null;
+}
+
+/**
+ * THE ENDER'S PROCESS (`node hook.mjs ender <session id> <origin> <watcher
+ * pid>`): `runEnder` with the real clock, the process table, the links folder
+ * (a live link of any process that names the session keeps the row unmarked),
+ * and one `POST /api/sessions/<id>/end` (the mark, no body) with the
+ * credential that the hooks use. Claude Code is `CLAUDE_PID` of the
+ * environment that the hook handed on.
+ */
+async function enderMain() {
+  const [sessionId, origin, watcherPid] = process.argv.slice(3);
+  const claude = claudeKey(process.env);
+  const dir = linksDir();
+  await runEnder(
+    { sessionId, origin, watcherPid: Number(watcherPid), claudePid: claude ? Number(claude) : Number.NaN },
+    {
+      now: Date.now,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      alive: processAlive,
+      mark: async (link) => (await sessionCall(link, "POST", `/api/sessions/${link.sessionId}/end`)).status,
+      linked: (id) => sessionLinked(dir, id, processAlive),
+      trace,
+    },
+  );
+  return null;
+}
+
+/** The longest that the Interrupt hook waits for its job to reach the waiter's stdin. */
+const WAITER_WRITE_MS = 2000;
+
+/**
+ * Start the interrupt's waiter (0.8.2, the review of #1068i), detached in the
+ * same way as the keeper, and write its job to the waiter's stdin: the start
+ * time, the turn and the transcript's path go there and not on its command
+ * line. Resolves whether it started. The job's write is awaited (at most
+ * `WAITER_WRITE_MS`), because this process exits as soon as the hook is done.
+ */
+async function spawnWaiter(job) {
+  let child;
+  try {
+    child = spawn(process.execPath, [HOOK_FILE, "waiter"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+      env: process.env,
+      cwd: process.cwd(),
+    });
+  } catch {
+    return false;
+  }
+  child.on("error", () => {});
+  if (!child.pid) return false;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, WAITER_WRITE_MS);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    child.stdin.on("error", done);
+    child.stdin.end(`${JSON.stringify({ v: 1, ...job })}\n`, done);
+  });
+  child.unref();
+  return true;
+}
+
+/**
+ * THE WAITER'S PROCESS (`node hook.mjs waiter`, its job on stdin):
+ * `runIdleWaiter` with the real clock, files, process table and network.
+ */
+async function waiterMain() {
+  let job = null;
+  try {
+    job = JSON.parse(await readStdin());
+  } catch {
+    job = null;
+  }
+  const dir = linksDir();
+  await runIdleWaiter(job, hookDeps(dir, claudeKey(process.env)));
+  return null;
+}
+
+/**
  * Does this computer hold a credential that a keeper could register with?
  * Any credential of the watch's origin, also an access token that ran out:
  * the keeper renews it, a hook never does.
@@ -120,7 +289,7 @@ function canRegister() {
 }
 
 /** The events `hooks/hooks.json` runs this file for. */
-const EVENTS = new Set(["stop", "permission", "idle", "tool", "prompt", "start", "pretool", "batch", "request", "maker"]);
+const EVENTS = new Set(["stop", "failure", "interrupt", "end", "permission", "idle", "tool", "prompt", "start", "pretool", "batch", "request", "maker"]);
 /** A hook that SIGTERM stopped leaves by now: Claude Code kills it 1.4 s after the signal. */
 const STOP_CAP_MS = 1350;
 /** The most stdin read: a turn's last message can be long, and the rest is cut. */
@@ -368,6 +537,10 @@ function onStop(fn) {
 
 async function main() {
   const event = process.argv[2];
+  // The ender (0.8.2) is no hook of hooks.json: `end` starts it, with no stdin.
+  if (event === "ender") return enderMain();
+  // Nor is the interrupt's waiter (0.8.2): `interrupt` starts it, with its job on stdin.
+  if (event === "waiter") return waiterMain();
   if (!EVENTS.has(event)) return null;
   if (notClaudeCode(process.env, null)) return null;
   const dir = linksDir();
@@ -402,6 +575,7 @@ async function main() {
   }
   if (notClaudeCode(process.env, input)) return null;
   if (event === "maker") return runMaker(input, dir, key);
+  if (event === "end") return runEnd(input, dir, key);
   const out = await runHook(event, input, hookDeps(dir, key));
   // Only the request hook prints, and only a decision object.
   return event === "request" && out && typeof out === "object" ? out : null;
@@ -485,6 +659,8 @@ function hookDeps(dir, key) {
     canRegister,
     // The progress notes (0.7.0, #974i, `runProgress`).
     readProgress: readTranscriptLines,
+    // The interrupt's detached waiter (0.8.2, the review of #1068i), only with a Claude Code process.
+    handOffIdle: key ? spawnWaiter : null,
   };
 }
 

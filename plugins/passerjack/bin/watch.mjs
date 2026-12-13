@@ -46,8 +46,11 @@
  * silently and idempotently (same `clientId`), and each feed carries the
  * session id so the server can keep it marked present. The `clientId` comes
  * from the Claude Code session and the sign-in (`sessionClientId`), so a
- * restarted or resumed Claude Code comes back to the SAME row. A registration
- * that fails prints nothing and the watch runs on without presence.
+ * restarted or resumed Claude Code comes back to the SAME row, unless another
+ * Claude Code that still runs holds that row (a second terminal on the same
+ * session, `linkedElsewhere`): then it registers a row of its own. A
+ * registration that fails prints nothing and the watch runs on without
+ * presence.
  *
  * THE WATCHER NEVER ENDS ITS SESSION ON THE SERVER. SIGINT, SIGTERM and SIGHUP
  * (Claude Code closing), a new sign-in and every lane stopping all leave the
@@ -58,7 +61,18 @@
  * the agent bridge does the same (`bridge.mjs`, session end). The signal
  * handlers are the exit path (the lanes never resolve on their own, so
  * `beforeExit` would never fire): they let a refresh in flight finish, remove
- * this watcher's link file and exit.
+ * this watcher's link file and exit. FROM 0.8.2 (#1045i) THE SESSIONEND HOOK
+ * MARKS the row ended when Claude Code itself exits (`hook.mjs end`,
+ * `runEnder` in `hook-core.mjs`; `POST /api/sessions/<id>/end`), which
+ * deletes nothing: the thread and an unread owner message stay, and this
+ * watcher's next registration of the same row (a resume) clears the mark; a
+ * resume registers once more 12 s later, for a mark that crossed its first
+ * registration (`settleLater`). Only
+ * after this watcher and Claude Code are gone, with no live link of any
+ * process naming the row, and never at `/clear` or `/resume`. Claude Code
+ * stops this monitor BEFORE it runs SessionEnd, and the link goes with it, so
+ * the hook marks the row that the hooks kept in their state (`row`,
+ * `noteRow`). A signal to this watcher alone marks nothing.
  */
 
 import { execFile } from "node:child_process";
@@ -170,11 +184,12 @@ import {
   registeredLine,
   reprintsRegistered,
   resumeHeader,
+  resumeSettleMs,
   sessionBody,
   sessionIdFrom,
 } from "./watch-core.mjs";
 
-const VERSION = "0.8.1";
+const VERSION = "0.8.2";
 
 /**
  * Where this watcher tells the plugin's hooks which session it holds
@@ -517,6 +532,8 @@ class Presence {
     this.announcedId = null;
     /** The session id the link file names now, or null when there is none. */
     this.linkedId = null;
+    /** The old row that this watch registered once more (`settleLater`), or null. */
+    this.settledId = null;
     /**
      * How the last registration went: `ok`, `unreachable` (no answer, or a
      * 5xx), `refused-401` (a dead key) or `refused-other` (any other refusal,
@@ -604,12 +621,34 @@ class Presence {
     this.id = id;
     this.confirmedAt = id ? Date.now() : 0;
     this.relink();
+    // The server's 200 is an old row, which an ender's mark can cross; its 201 is a new row (`settleLater`).
+    if (id) this.settleLater(id, res.status === 200);
     if (id && id !== this.announcedId && reprintsRegistered("new-id")) {
       this.announcedId = id;
       print(registeredLine({ ...this.body, id }));
     }
     if (id) return "ok";
     return res.status === 401 ? "refused-401" : "refused-other";
+  }
+
+  /**
+   * ONE MORE REGISTRATION OF AN OLD ROW (0.8.2, #1045i, the review of release
+   * 29; `RESUME_SETTLE_MS` in `watch-core.mjs`). The ender of the Claude Code
+   * that exited marks the row ended when no live link names it, and this
+   * registration came before this watch's link. A mark that crossed it is
+   * cleared by the registration `resumeSettleMs` later, once for each row of
+   * this watch, at its first registration: a new row (201, `old` false) is no
+   * row that an ender knows, and a later 200 for it is this watch's own beat.
+   * Silent, as each same-id registration is.
+   */
+  settleLater(id, old) {
+    if (this.settledId === id) return;
+    this.settledId = id;
+    if (!old) return;
+    const timer = setTimeout(() => {
+      if (!this.disabled && this.id === id) void this.register();
+    }, resumeSettleMs(process.env));
+    timer.unref?.();
   }
 
   /**

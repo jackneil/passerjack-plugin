@@ -122,13 +122,21 @@ export function removeLink(dir, key, watcherPid) {
 
 /**
  * Does a link of ANOTHER Claude Code process (another key) name this session,
- * with its watcher still running? Two terminals that resume one Claude Code
- * session (`claude --continue` while the first still runs) derive the same
- * presence `clientId` and would share one row, so both would act on and ack
- * one owner message (/dcr wave 2). The watcher that finds one registers with
- * a random `clientId` instead (`Presence` in watch.mjs). With `lowerThan`,
- * only the keys below it count: two terminals that started in the same
- * instant both see each other, and only the higher one moves.
+ * with that Claude Code AND its watcher still running? Two terminals that
+ * resume one Claude Code session (`claude --continue` while the first still
+ * runs) derive the same presence `clientId` and would share one row, so both
+ * would act on and ack one owner message (/dcr wave 2). The watcher that finds
+ * one registers with a random `clientId` instead (`Presence` in watch.mjs).
+ * With `lowerThan`, only the keys below it count: two terminals that started
+ * in the same instant both see each other, and only the higher one moves.
+ *
+ * THE CLAUDE CODE MUST RUN TOO (the review of release 29): the key is that
+ * process's id, and its keeper lives up to one guard tick (`KEEPER_TICK_MS`,
+ * 3 s) after it exits. A `claude -p --continue` in that time took the dead
+ * process's link for a second terminal and registered a NEW row, so the old
+ * row kept its thread and the owner's unread message. The ender's look
+ * (`sessionLinked`) still counts such a link: it marks nothing while a watcher
+ * of the row runs.
  *
  * @param {string} dir
  * @param {string | null} key
@@ -137,6 +145,32 @@ export function removeLink(dir, key, watcherPid) {
  */
 export function linkedElsewhere(dir, key, sessionId, { lowerThan = null, alive = processAlive } = {}) {
   if (!key || !UUID_RE.test(sessionId)) return false;
+  return liveLinkNames(
+    dir,
+    sessionId,
+    (other) => other !== key && (lowerThan === null || Number(other) < Number(lowerThan)) && alive(Number(other)),
+    alive,
+  );
+}
+
+/**
+ * Does a live link of ANY Claude Code process of this computer name this
+ * session? The ender's check before each mark (0.8.2, the review of
+ * #1045i): `claude --continue` started just after the exit registers the SAME
+ * row (`sessionClientId`), and a mark that lands after that registration
+ * would stand on a live session until it registers again.
+ *
+ * @param {string} dir
+ * @param {string} sessionId
+ * @param {(pid: number) => boolean} [alive]
+ */
+export function sessionLinked(dir, sessionId, alive = processAlive) {
+  if (typeof sessionId !== "string" || !UUID_RE.test(sessionId)) return false;
+  return liveLinkNames(dir, sessionId, () => true, alive);
+}
+
+/** Whether a link file of a key that `accept` takes names `sessionId` with a running watcher. Never throws. */
+function liveLinkNames(dir, sessionId, accept, alive) {
   let names = [];
   try {
     names = fs.readdirSync(dir);
@@ -146,8 +180,7 @@ export function linkedElsewhere(dir, key, sessionId, { lowerThan = null, alive =
   const wanted = sessionId.toLowerCase();
   for (const name of names) {
     const match = /^([0-9]+)\.json$/.exec(name);
-    if (!match || match[1] === key) continue;
-    if (lowerThan !== null && !(Number(match[1]) < Number(lowerThan))) continue;
+    if (!match || !accept(match[1])) continue;
     const held = linkHolder(dir, match[1]);
     if (held && held.sessionId.toLowerCase() === wanted && alive(held.watcherPid)) return true;
   }
@@ -182,10 +215,15 @@ const CLAUDE_SESSION_RE = /^[A-Za-z0-9._:-]{8,200}$/;
  * as a uuid (version 8, RFC 9562), which is all the server asks of a
  * `clientId`. So a restarted or resumed Claude Code registers the SAME row,
  * and a message the owner sent to that row still reaches it; two watchers in
- * one Claude Code PROCESS (a plugin reload) share the row. Two running
- * processes on one session (a second terminal that resumed it) must not:
- * the later one finds the earlier one's live link (`linkedElsewhere`) and
- * registers with a random id. The sign-in is in the hash
+ * one Claude Code PROCESS (a plugin reload) share the row. From 0.8.2
+ * (#1045i) a real exit MARKS the row ended (`runEnder` in `hook-core.mjs`),
+ * which deletes nothing, and that registration of the same row clears the
+ * mark. Two running processes on one session (a second terminal that resumed
+ * it) must not share it: the later one finds the earlier one's live link
+ * (`linkedElsewhere`: that Claude Code and its watcher both run) and
+ * registers with a random id. A link of a Claude Code that exited is no
+ * second terminal, so a resume at once after an exit gets the row back. The
+ * sign-in is in the hash
  * because the server refuses (409) a `clientId` that another credential
  * registered: a new sign-in gets a new row. With no session id, a random
  * uuid, as before.
@@ -354,6 +392,15 @@ export function processAlive(pid) {
  *     posts `machine_turn` and sets it to null (`turnWentOn` in
  *     `hook-core.mjs`). A prompt sets it to null too: its own post says that
  *     the session works.
+ *   - `row` (0.8.2, the review of #1045i): `{ sessionId, origin, watcherPid }`
+ *     of the live link that a hook of this process saw last (a session start,
+ *     a prompt, each end of a turn; `noteRow` in `hook-core.mjs`), or null. It
+ *     is what the SessionEnd hook marks ended when the link is gone: Claude Code
+ *     stops the monitor about 1.4 s BEFORE it runs SessionEnd, and the watcher
+ *     removes its link on its way out (walked on Claude Code 2.1.346 and
+ *     2.1.334). A session start of a NEW process (`startup`, `resume`) sets it
+ *     to null first, so a file of an older process with the same id names
+ *     nothing. Ids, an address and a process id: no credential, no text.
  */
 export function hookStatePath(dir, key) {
   return path.join(dir, `${key}.hooks.json`);
@@ -369,7 +416,8 @@ export function hookStatePath(dir, key) {
  * @typedef {{ pid: number, n: number }} ShellClaim
  * @typedef {{ key: string, toolUseId: string | null, call: string | null }} ReleasedMark
  * @typedef {{ path: string, at: number }} ProgressMark
- * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null, endedAt: number | null }} HookState
+ * @typedef {{ sessionId: string, origin: string, watcherPid: number }} HeldRow
+ * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null, endedAt: number | null, row: HeldRow | null }} HookState
  */
 
 /**
@@ -378,8 +426,14 @@ export function hookStatePath(dir, key) {
  * @returns {HookState}
  */
 export function newHookState() {
-  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null, endedAt: null };
+  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null, endedAt: null, row: null };
 }
+
+/**
+ * The longest origin that `row` keeps: a scheme, a host name of at most 253
+ * characters (DNS) and a port fit in 300. A longer one is no origin.
+ */
+export const MAX_ROW_ORIGIN_CHARS = 300;
 
 /** The longest transcript path that the state keeps (a path past it gets no progress notes). */
 export const MAX_TRANSCRIPT_PATH_CHARS = 4096;
@@ -498,6 +552,21 @@ export function parseHookState(value) {
   if (Number.isFinite(value.makerAskedAt) && value.makerAskedAt >= 0) out.makerAskedAt = value.makerAskedAt;
   // The Stop whose turn_ended no tool batch answered yet (0.8.1, the review of #1059i).
   if (Number.isSafeInteger(value.endedAt) && value.endedAt >= 0) out.endedAt = value.endedAt;
+  // The row that SessionEnd ends when the link is gone (0.8.2, the review of #1045i).
+  const h = value.row;
+  if (
+    h &&
+    typeof h === "object" &&
+    typeof h.sessionId === "string" &&
+    UUID_RE.test(h.sessionId) &&
+    typeof h.origin === "string" &&
+    h.origin.length <= MAX_ROW_ORIGIN_CHARS &&
+    /^https?:\/\/[^\s/]+$/i.test(h.origin) &&
+    Number.isSafeInteger(h.watcherPid) &&
+    h.watcherPid > 0
+  ) {
+    out.row = { sessionId: h.sessionId.toLowerCase(), origin: h.origin, watcherPid: h.watcherPid };
+  }
   const g = value.progress;
   if (
     g &&
