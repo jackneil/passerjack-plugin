@@ -465,6 +465,24 @@ watcher registered, with the credential that registered it:
   Nothing is marked at `/clear` or `/resume`: the same Claude Code goes on.
   Nothing is marked when another Claude Code already uses this session again
   (you started `claude --continue` at once). See "Who can see this session".
+- **A run of `claude -p` ends** (0.8.3). At the exit of a run of `claude -p`,
+  Claude Code stops the hook for the end of the turn before it can send
+  anything. Until 0.8.3 the Agents page then said that the session worked, and
+  the turn's last message did not arrive. Now the small process that starts at
+  the exit sends that the turn ended first, with the last message from the
+  session's transcript, and then marks the session. It sends nothing when a
+  hook already sent the end of that turn. For an error of the API it sends the
+  fixed sentence for the type of the error. The switch in "Do not send the
+  turn's text" also applies to this message. When the first send fails, the
+  process tries one more time 2 seconds later. It does not try again when a
+  new run of the same conversation started in those 2 seconds (for example
+  `claude -p --continue`), because the new run already says that the session
+  works.
+- **A resumed run of `claude -p --continue` starts** (0.8.3). When no watcher
+  runs, the hook at the start of the session starts the keeper process. Until
+  0.8.3 the hook for your prompt ran before the keeper was ready, and the page
+  did not show that the session worked. Now the prompt hook waits up to 8
+  seconds for the keeper, and then says that the session works.
 - **A turn continues after it ended** (0.8.1). A Stop hook can make Claude
   continue a turn that ended, for example `/goal` when the goal is not met.
   No prompt starts that work. So the first batch of tool calls of Claude
@@ -506,7 +524,8 @@ also holds the path of the session's transcript and the place in it up to
 which the notes were sent, and when a hook last started the keeper. From
 0.8.0 it also holds when the hook last asked Claude for the session id. From
 0.8.1 it also holds when the last turn ended, until a batch of tool calls or a
-prompt says that the session works again. The file
+prompt says that the session works again. From 0.8.3 it also holds when the
+end of the last turn arrived on PasserJack. The file
 never holds a text, a key or a token. A second small file holds the versions
 of Claude Code that refused an answer, when there are any.
 
@@ -625,3 +644,8 @@ The first command ends the sign-in on the server and deletes the saved file.
 Run it before the uninstall, because the uninstall removes the command. If you
 set `PASSERJACK_API_KEY`, delete it from your environment and revoke the key in
 Settings > Agents.
+
+## License
+
+The plugin has the MIT license (from 0.8.3). The `LICENSE` file has the full
+text.

@@ -57,7 +57,10 @@
  *     its watcher are gone and no live link names it. It deletes nothing.
  *     Never at `/clear` or `/resume`. With the monitor, the link is gone by
  *     then (Claude Code stops the monitor first), so the row is the one that
- *     a hook kept in the hooks' state (`noteRow`, `row`).
+ *     a hook kept in the hooks' state (`noteRow`, `row`). From 0.8.3
+ *     (#1087i), before the mark, the ender posts the turn end that the
+ *     transcript shows and that no hook posted (`exitTurnEnd`): `claude -p`
+ *     kills the async Stop hook at its teardown, before it starts.
  *   - Notification `permission_prompt`: a MARK in the hooks' state
  *     (`pending`), then the minute, then `waiting_permission` with the tool's
  *     NAME only (never its input), from the transcript's one pending tool
@@ -1220,6 +1223,9 @@ export async function runHook(event, input, deps) {
   try {
     const startedAt = deps.now();
     const transcript = typeof input.transcript_path === "string" ? input.transcript_path : null;
+    // The floor of the turn ends (0.8.3, #1087i) is read FIRST: the lock of
+    // `markProgress` can wait for seconds, and the transcript grows meanwhile.
+    const floor = event === "start" && NEW_SESSION_SOURCES.has(input.source) ? turnEndFloor(input.source, transcript, deps, startedAt) : null;
     if (event === "start" || event === "prompt") await markProgress(deps, transcript);
 
     if (event === "start") {
@@ -1234,9 +1240,18 @@ export async function runHook(event, input, deps) {
           s.requestTurn = (s.requestTurn ?? 0) + 1;
           endRequests(s, deps);
         }
-        // A NEW Claude Code process (0.8.2, `noteRow`): a state file of an
-        // older process with the same id names no row of this one.
-        if (input.source === "startup" || input.source === "resume") s.row = null;
+        // A NEW SESSION (0.8.2, `noteRow`; a fork too from 0.8.3,
+        // `NEW_SESSION_SOURCES`): a state file of an older process with the
+        // same id names no row of this one. THE FLOOR OF THE TURN ENDS
+        // (0.8.3, #1087i, `turnEndFloor`): the last turn end of an older
+        // process in the transcript, so the exit of this one never posts it
+        // again (`exitTurnEnd`: a `claude --continue` that exits with no new
+        // turn found the last turn of the run before). Always written, null
+        // too: an older floor of a reused id goes.
+        if (NEW_SESSION_SOURCES.has(input.source)) {
+          s.row = null;
+          s.endPostedAt = floor;
+        }
       });
       // Presence (0.7.0) AFTER the state: its wait must not hold back the reset.
       await ensureKeeper(event, input, deps);
@@ -1395,7 +1410,15 @@ export async function runHook(event, input, deps) {
       // THE TURN'S WORDS, at once and at each turn end (0.6.0): before the gates
       // below, which decide only if the session waits for the person. Until
       // then, 92% of the turn-end texts never arrived.
-      await postTurnEnded(deps, link, words, background);
+      const ended = await postTurnEnded(deps, link, words, background);
+      // THE MARK OF A TURN END THAT LANDED (0.8.3, #1087i): the SessionEnd
+      // hook posts a turn end that the transcript shows and that no hook
+      // posted (`exitTurnEnd`), because a headless run kills this hook first.
+      if (ended >= 200 && ended < 300) {
+        await deps.update((s) => {
+          if (typeof s.endPostedAt !== "number" || s.endPostedAt < startedAt) s.endPostedAt = startedAt;
+        });
+      }
       // THE RACE (0.8.1): a batch of the turn that went on (or a prompt) took
       // the mark while this post was on its way, and its own post can have
       // landed BEFORE this `turn_ended`. Then the server reads finished, so the
@@ -2012,12 +2035,20 @@ const KEEPER_STEP_MS = 500;
  */
 const KEEPER_EVENTS = new Set(["start", "prompt", "stop", "failure", "interrupt"]);
 
-/** Wait up to `ms` for a live link. Answers it, or null. */
-async function linkWithin(deps, ms) {
-  for (let left = ms; ; left -= KEEPER_STEP_MS) {
+/**
+ * Wait until `deadline` (a time of `deps.now`) for a live link. Answers it,
+ * or null. The clock ends the wait, not a count of steps (the review of
+ * release 30): a slow read of the link is inside the bound, and the last
+ * pause is cut to the time that is left, so the wait ends at most one link
+ * read after the deadline.
+ */
+async function linkUntil(deps, deadline) {
+  for (;;) {
     const link = deps.link();
-    if (link || left <= 0) return link;
-    await deps.sleep(KEEPER_STEP_MS);
+    if (link) return link;
+    const left = deadline - deps.now();
+    if (left <= 0) return null;
+    await deps.sleep(Math.min(KEEPER_STEP_MS, left));
   }
 }
 
@@ -2035,28 +2066,59 @@ async function linkWithin(deps, ms) {
  * race start one). The `start` of a new session gives its monitor
  * `KEEPER_START_WAIT_MS` first; `prompt` and `stop` wait up to
  * `KEEPER_LINK_WAIT_MS` for the keeper's link, so their own post lands.
- * Answers `started`, `running` or null. Never throws past its caller's catch.
+ *
+ * A KEEPER THAT ANOTHER HOOK STARTED A MOMENT AGO (#1091i). On a resume
+ * (`claude -p --continue`) the `start` hook starts the keeper and does not
+ * wait (its own post needs no link), and the `prompt` hook runs about 50 ms
+ * later, before the keeper has claimed `<CLAUDE_PID>.keeper.json`: no link,
+ * no live keeper, and `keeperAt` inside `KEEPER_RESPAWN_MS`. Until 0.8.3 the
+ * hook left there, and the prompt's `working` was lost on every resume (0 of
+ * 7 in the live walk of release 29). Now a hook that finds a keeper started
+ * less than `KEEPER_LINK_WAIT_MS` ago waits for its link until
+ * `keeperAt + KEEPER_LINK_WAIT_MS`: the same bound as the hook that started
+ * it, never a new full wait, so a keeper that never links costs each later
+ * hook at most the rest of that window (the Interrupt hook is synchronous).
+ * The CLOCK ends that wait (`linkUntil`; the review of release 30): the wait
+ * for the state's lock (up to `HOOK_LOCK_WAIT_MS`, 3 s) and slow reads of the
+ * link are inside the bound, so the hook leaves at most one link read after it.
+ * Answers `started`, `running`, `starting` or null. Never throws past its
+ * caller's catch.
  */
 export async function ensureKeeper(event, input, deps) {
   if (!KEEPER_EVENTS.has(event) || !deps.spawnKeeper) return null;
   if (deps.link()) return null;
   if (deps.claudeAlive && !deps.claudeAlive()) return null;
   if (deps.canRegister && !deps.canRegister()) return null;
-  if (event === "start" && input.source === "startup" && (await linkWithin(deps, KEEPER_START_WAIT_MS))) return null;
-  const waitForLink = async () => {
-    if (event !== "start") await linkWithin(deps, KEEPER_LINK_WAIT_MS);
+  if (event === "start" && input.source === "startup" && (await linkUntil(deps, deps.now() + KEEPER_START_WAIT_MS))) return null;
+  const waitForLink = async (deadline = deps.now() + KEEPER_LINK_WAIT_MS) => {
+    if (event !== "start") await linkUntil(deps, deadline);
   };
   if (deps.keeperAlive?.()) {
     await waitForLink();
     return "running";
   }
-  const now = deps.now();
+  /** The `keeperAt` of a keeper that a hook started inside `KEEPER_RESPAWN_MS`, read under the lock. */
+  let startedAt = null;
   const due = await deps.update((s) => {
-    if (s.keeperAt !== null && s.keeperAt !== undefined && now - s.keeperAt < KEEPER_RESPAWN_MS && now >= s.keeperAt) return false;
+    // The clock UNDER the lock: its wait can be `HOOK_LOCK_WAIT_MS` (3 s),
+    // and another hook can have written `keeperAt` meanwhile.
+    const now = deps.now();
+    if (s.keeperAt !== null && s.keeperAt !== undefined && now - s.keeperAt < KEEPER_RESPAWN_MS && now >= s.keeperAt) {
+      startedAt = s.keeperAt;
+      return false;
+    }
     s.keeperAt = now;
     return true;
   });
-  if (!due) return null;
+  if (!due) {
+    // The clock again AFTER the lock: the window ends at `keeperAt +
+    // KEEPER_LINK_WAIT_MS`, whatever the lock and the state's write took.
+    if (due === false && startedAt !== null && deps.now() - startedAt < KEEPER_LINK_WAIT_MS) {
+      await waitForLink(startedAt + KEEPER_LINK_WAIT_MS);
+      return "starting";
+    }
+    return null;
+  }
   const pid = deps.spawnKeeper();
   deps.trace?.("keeper", pid ? "started" : "not-started");
   if (!pid) return null;
@@ -2174,8 +2236,34 @@ function enderTargetOk(target) {
  * because it took the thread and an unread owner message seconds after an
  * exit).
  *
- * @param {{ sessionId: string, origin: string, watcherPid: number, claudePid: number }} target
- * @param {{ now: () => number, sleep: (ms: number) => Promise<void>, alive: (pid: number) => boolean, mark: (link: { sessionId: string, origin: string }) => Promise<number>, linked: (sessionId: string) => boolean, trace?: (...words: unknown[]) => void }} deps
+ * THE TURN END THAT THE EXIT TOOK (0.8.3, #1087i): `target.turnEnded`, the
+ * words that the SessionEnd hook found in the transcript for a turn end that
+ * no hook posted (`exitTurnEnd`), goes as `turn_ended` with unknown counts
+ * (`background: null`), with one more try after a status that a later try
+ * can fix (`postTurnEnded`), always BEFORE the mark. NO RETRY once a chained
+ * resume links (the review of release 30): `claude -p a; claude -p --continue
+ * b` starts run b while the retry of run a waits its 2 s, run b's prompt
+ * posts `working`, and a retry after it would add run a's words as a second
+ * entry and read run b as ended while it works. So before the retry the
+ * ender looks for a live link of ANOTHER Claude Code process that names the
+ * session (`deps.linked(sessionId, claudePid)`, which passes over this
+ * process's own link: its keeper outlives it by up to one guard tick). With
+ * one, the retry does not go (`turn-ended-dropped`). WHEN depends on the kind:
+ * - A NORMAL END (the Stop hook that the exit killed) goes AT ONCE, before
+ *   the wait: the Stop hook is dead by then, and no resume can have said
+ *   `working` yet. After the wait a chained `claude -p --continue` (started
+ *   at the exit) holds the same row with a live link, and a post gated on
+ *   that link lost the last words of every run of a chain but the last
+ *   (walked: 2 of 3).
+ * - AN API ERROR (`target.turnFailed`) goes AFTER the wait, because a
+ *   StopFailure hook can still be at work beside SessionEnd: the ender looks
+ *   at the hooks' state again first (`deps.posted`, `endPostedAt` against the
+ *   turn's time `target.turnAt`), and a turn end that landed in the meantime
+ *   is not posted again (`ender turn-end-landed`). Not while a live link
+ *   names the session (a resume): its `working` must stay the last word.
+ *
+ * @param {{ sessionId: string, origin: string, watcherPid: number, claudePid: number, turnEnded?: unknown, turnAt?: unknown, turnFailed?: unknown }} target
+ * @param {{ now: () => number, sleep: (ms: number) => Promise<void>, alive: (pid: number) => boolean, mark: (link: { sessionId: string, origin: string }) => Promise<number>, linked: (sessionId: string, except?: number) => boolean, request?: (link: { sessionId: string, origin: string }, body: Record<string, unknown>) => Promise<{ status: number }>, posted?: (at: number | null) => boolean, trace?: (...words: unknown[]) => void }} deps
  */
 export async function runEnder(target, deps) {
   try {
@@ -2183,6 +2271,16 @@ export async function runEnder(target, deps) {
       deps.trace?.("ender", "bad-target");
       return null;
     }
+    const link = { sessionId: target.sessionId.toLowerCase(), origin: target.origin };
+    const words = deps.request ? enderTurnEnd(target.turnEnded) : null;
+    const failed = target.turnFailed === true;
+    // The look before a RETRY of the turn end (the review of release 30): a
+    // live link of ANOTHER Claude Code process that names the session is a
+    // chained resume, and its prompt can have posted `working`. The link of
+    // this process (`target.claudePid`) is passed over: its keeper outlives it
+    // by up to one guard tick, and is no resume.
+    const mayRetry = () => !deps.linked(link.sessionId, target.claudePid);
+    if (words && !failed) await postTurnEnded(deps, link, words, null, mayRetry);
     const deadline = deps.now() + ENDER_WAIT_MS;
     while (deps.alive(target.claudePid) || deps.alive(target.watcherPid)) {
       if (deps.now() >= deadline) {
@@ -2191,7 +2289,11 @@ export async function runEnder(target, deps) {
       }
       await deps.sleep(ENDER_STEP_MS);
     }
-    const link = { sessionId: target.sessionId.toLowerCase(), origin: target.origin };
+    if (words && failed && !deps.linked(link.sessionId)) {
+      const at = Number.isSafeInteger(target.turnAt) ? target.turnAt : null;
+      if (deps.posted?.(at)) deps.trace?.("ender", "turn-end-landed");
+      else await postTurnEnded(deps, link, words, null, mayRetry);
+    }
     /** One try, unless a live link names the session now: then null. */
     const tryMark = async () => {
       if (deps.linked(link.sessionId)) {
@@ -2215,6 +2317,180 @@ export async function runEnder(target, deps) {
     }
     return null;
   }
+}
+
+/**
+ * The words of a turn end that the ender may post, from its job: `{}` (a turn
+ * end with no words) or `{ lastMessage }` (a text that is not blank, cut to
+ * `MAX_SENT_CHARS`). Anything else, a missing job included, is null: no post.
+ */
+export function enderTurnEnd(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const keys = Object.keys(value);
+  if (keys.length === 0) return {};
+  if (keys.length !== 1 || typeof value.lastMessage !== "string" || !value.lastMessage.trim()) return null;
+  return { lastMessage: clipText(value.lastMessage) };
+}
+
+/**
+ * The `stop_reason` values of a main-thread assistant message that ends the
+ * turn. `tool_use` goes on to a tool; a missing reason is a message that is
+ * not whole. Anything else is not read as an end.
+ */
+const TURN_END_REASONS = new Set(["end_turn", "stop_sequence", "refusal"]);
+
+/**
+ * THE LAST TURN OF A TRANSCRIPT, IF IT ENDED (0.8.3, #1087i). `lines` are the
+ * transcript's last lines (`tail`: the first one, cut, does not parse and is
+ * passed over). From the end, the first main-thread record (not `isSidechain`)
+ * of the type `user` or `assistant` decides:
+ * - `user` (a prompt, or a tool's answer that the model did not read yet):
+ *   the turn did not end. Null.
+ * - an `assistant` error line (the `<synthetic>` model, `isApiErrorMessage`):
+ *   the turn ended on an API error. `{ failed: true, error, text: null, at }`,
+ *   where `error` is the line's `error` type (the word that StopFailure gets
+ *   too, `failureSentence`). Its text is the API's own words, which never go
+ *   (#1068i).
+ * - an `assistant` message whose `stop_reason` ends the turn
+ *   (`TURN_END_REASONS`): `{ failed: false, text, at }`, where `text` is the
+ *   LAST text block of that message, or null with none. Claude Code writes
+ *   one record for each block (a thinking block, then each text block), all
+ *   with one `message.id` and the same `stop_reason`, and its Stop hook's
+ *   `last_assistant_message` is that last text block (walked on 2.1.346: a
+ *   thinking block and two text blocks gave the Stop hook the second text
+ *   only), so a turn end that lands twice has the same words.
+ * - any other `assistant` record (a tool call, a message that is not whole):
+ *   null.
+ * `at` is that record's `timestamp` in ms, or null. Never throws.
+ *
+ * @param {string[]} lines
+ * @returns {{ failed: boolean, error?: unknown, text: string | null, at: number | null } | null}
+ */
+export function endedTurnOf(lines) {
+  let found = null;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    // Most lines after a turn's end are attachments and system lines: parse only a candidate.
+    if (!line.includes('"user"') && !line.includes('"assistant"')) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!record || typeof record !== "object" || record.isSidechain === true) continue;
+    if (record.type !== "user" && record.type !== "assistant") continue;
+    if (record.type === "user") break;
+    const message = record.message;
+    if (!message || typeof message !== "object") break;
+    if (found === null) {
+      const stamp = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
+      const at = Number.isFinite(stamp) ? stamp : null;
+      if (message.model === "<synthetic>" || record.isApiErrorMessage === true) return { failed: true, error: record.error, text: null, at };
+      if (!TURN_END_REASONS.has(message.stop_reason)) return null;
+      found = { id: typeof message.id === "string" ? message.id : null, at };
+    } else if (found.id === null || message.id !== found.id) {
+      break;
+    }
+    // The newest text block of the message is its last words.
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    for (let b = blocks.length - 1; b >= 0; b -= 1) {
+      const block = blocks[b];
+      if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) return { failed: false, text: block.text, at: found.at };
+    }
+    if (found.id === null) break;
+  }
+  return found === null ? null : { failed: false, text: null, at: found.at };
+}
+
+/**
+ * Did a turn end at or after `at` land? `endPostedAt` is the start of the last
+ * turn end whose `turn_ended` landed (`runHook`); a hook starts after the
+ * transcript line of its turn's end. With no time to compare, a landed turn
+ * end counts.
+ */
+export function turnEndLanded(endPostedAt, at) {
+  return Number.isSafeInteger(endPostedAt) && (at === null || endPostedAt >= at);
+}
+
+/**
+ * The SessionStart sources after which the hooks' state holds nothing of the
+ * session that starts (the hooks reference, read 2026-12-13): a new session
+ * (`startup`), a resume (`resume`: `--continue`, `--resume`, `/resume`) and a
+ * fork (`fork`: `--fork-session`, `/fork`, `/branch`, a conversation moved to
+ * the background). Not `clear` or `compact`: the same session goes on.
+ */
+const NEW_SESSION_SOURCES = new Set(["startup", "resume", "fork"]);
+
+/**
+ * THE FLOOR OF THE TURN ENDS of a new session (0.8.3, #1087i): the
+ * `endPostedAt` that its start writes. The floor keeps out only the turn ends
+ * of an OLDER process: an interactive `claude --continue` that exits with no
+ * new turn finds the run before's last turn in the transcript, and must not
+ * post it again. So it comes from the transcript, never from the hook's
+ * clock: Claude Code does not wait for the async SessionStart hook before it
+ * calls the API, and on a loaded computer a fast reply's line can be older
+ * than the hook's start (the review of release 30). The floor is:
+ * - null for `startup`: a new session's transcript holds no older turn, and
+ *   a turn end that is in it already is this process's own.
+ * - for `resume` and `fork`, the `at` of the last turn end that
+ *   `endedTurnOf` finds at the transcript's end now (`deps.tail`), or null
+ *   when the last turn did not end (the exit reads that tail in the same way).
+ *   A turn end line with no time, or no transcript, gives the hook's clock:
+ *   such a line never counts as new.
+ * KNOWN LIMIT: a resume whose whole first turn is in the transcript before
+ * this hook reads it takes that turn as the floor, and its exit posts no turn
+ * end. Nothing in the transcript tells the two processes apart (a time from
+ * this hook comes later still). Never throws past its caller's catch.
+ *
+ * @param {unknown} source
+ * @param {string | null} transcript
+ * @param {{ tail?: (file: string) => string }} deps
+ * @param {number} startedAt
+ * @returns {number | null}
+ */
+function turnEndFloor(source, transcript, deps, startedAt) {
+  if (source === "startup") return null;
+  if (!transcript || typeof deps.tail !== "function") return startedAt;
+  const ended = endedTurnOf(String(deps.tail(transcript) ?? "").split("\n"));
+  if (!ended) return null;
+  return ended.at ?? startedAt;
+}
+
+/**
+ * THE TURN END THAT A HEADLESS EXIT TOOK (0.8.3, #1087i). In `claude -p`,
+ * Claude Code starts the async Stop hook at the end of the turn and kills it
+ * about 20 ms later at its teardown, before node can even start (walked on
+ * Claude Code 2.1.346: the shell line of a Stop hook got SIGTERM 19 ms after
+ * it began; the hooks reference: "Claude Code kills any async hook still
+ * running at teardown"). The StopFailure hook of an API error is lost in the
+ * same way in some runs, and lands in others (two walks with a 400). So no
+ * `turn_ended` went, the row stayed Working, and the turn's last words were
+ * lost. The SessionEnd hook is synchronous and runs at that exit, so it reads
+ * the transcript's end (`endedTurnOf`) and hands the ender a turn end that no
+ * hook posted: one whose last line is newer than `endPostedAt`
+ * (`turnEndLanded`; a later turn that a Stop hook's block continued is newer
+ * too). The words are the hook's: the last message under
+ * `PASSERJACK_SHARE_LAST_MESSAGE`, and for an API error the closed sentence of
+ * the line's `error` type (`failureSentence`). The ender posts a normal end
+ * at once and an API error's after a second look at the state (`runEnder`),
+ * because a StopFailure hook can still be at work beside SessionEnd. A turn
+ * end that lands twice with the same words is one entry on the server
+ * (`turnAlreadyEnded`). Answers `{ words, at, failed }` (`at`, the time of the
+ * turn's last line, or null; `failed`, an API error), or null when the last
+ * turn did not end or its end landed. Never throws.
+ *
+ * @param {{ endPostedAt?: number | null } | null} state
+ * @param {string} tailText
+ * @param {Record<string, string | undefined>} env
+ * @returns {{ words: { lastMessage?: string }, at: number | null, failed: boolean } | null}
+ */
+export function exitTurnEnd(state, tailText, env) {
+  if (typeof tailText !== "string" || !tailText) return null;
+  const ended = endedTurnOf(tailText.split("\n"));
+  if (!ended || turnEndLanded(state?.endPostedAt, ended.at)) return null;
+  if (ended.failed) return { words: { lastMessage: failureSentence(ended.error) }, at: ended.at, failed: true };
+  return { words: wordsShared(env) && ended.text ? { lastMessage: clipText(ended.text) } : {}, at: ended.at, failed: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -2378,9 +2654,13 @@ function turnEndWords(event, input, env) {
  * `docs/plans/2026-12-03-agents-like-being-there/index.html`). The state word
  * closes nothing on the server, so it goes at each turn end. One retry on a
  * status that a later try can fix. An older server answers 400, and that is
- * not tried again. Each drop has a trace word, so a live check can count them.
+ * not tried again. With `mayRetry` (the ender, `runEnder`), the retry goes
+ * only when it answers true at the end of the pause. Each drop has a trace
+ * word, so a live check can count them. Resolves to the last status.
+ *
+ * @param {(() => boolean) | null} [mayRetry]
  */
-async function postTurnEnded(deps, link, words, background) {
+async function postTurnEnded(deps, link, words, background, mayRetry = null) {
   const trace = deps.trace ?? (() => {});
   const post = async () => {
     const { status } = await deps.request(link, { state: "turn_ended", ...words, background });
@@ -2390,9 +2670,10 @@ async function postTurnEnded(deps, link, words, background) {
   let status = await post();
   if (transientStatus(status)) {
     await deps.sleep(TURN_ENDED_RETRY_MS);
-    status = await post();
+    if (!mayRetry || mayRetry()) status = await post();
   }
   if (status < 200 || status >= 300) trace("turn-ended-dropped");
+  return status;
 }
 
 /**

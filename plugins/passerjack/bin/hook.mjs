@@ -24,7 +24,11 @@
  * the watcher's credential: a MARK that the session ended, which deletes
  * nothing and which a resume's registration clears. Its arguments are ids
  * and an address, never a credential: the ender reads the credential as each
- * hook does.
+ * hook does. THE TURN END THAT THE EXIT TOOK (0.8.3, #1087i): `claude -p`
+ * kills the async Stop hook at its teardown, before node starts, so `end`
+ * reads the transcript's end and puts the words of a turn end that no hook
+ * posted (`exitTurnEnd`) on the ender's stdin; the ender posts `turn_ended`
+ * first, then waits and marks.
  *
  * THE INTERRUPT'S WAITER (0.8.2, the review of #1068i): Claude Code ignores
  * `async` on Interrupt and shows a running Interrupt hook on the next turn's
@@ -84,6 +88,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { authIdentity, hookBearer, loadAuth, remoteMark } from "./credentials.mjs";
 import {
+  exitTurnEnd,
+  turnEndLanded,
   POLL_MARGIN_MS,
   POLL_TIMEOUT_MS,
   POLL_WAIT_S,
@@ -115,7 +121,7 @@ import { makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.8.2";
+const VERSION = "0.8.3";
 
 /** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
 const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");
@@ -148,27 +154,50 @@ function spawnKeeper() {
 }
 
 /**
+ * The longest that the SessionEnd hook waits for the ender's job to reach its
+ * stdin: the budget of a plugin's SessionEnd hooks is 1.5 s, and the job is
+ * one short line.
+ */
+const ENDER_WRITE_MS = 500;
+/** The longest that the ender waits for its job on stdin before it goes on with none. */
+const ENDER_READ_MS = 2000;
+
+/**
  * Start the ender (0.8.2, #1045i), detached in the same way as the keeper: it
  * outlives this hook and Claude Code, and waits for both Claude Code and the
  * watcher to leave (`runEnder`). Its arguments are the link's session id,
  * origin and watcher pid, read now: the watcher removes the link on its way
- * out. Answers its pid, or null.
+ * out. Its JOB goes on its stdin (0.8.3, #1087i): `{ v: 1, turnEnded, turnAt,
+ * turnFailed }`, the words of a turn end that the exit took, the time of its
+ * transcript line and whether it was an API error (`exitTurnEnd`), never a
+ * command line. Resolves to its pid, or null.
  */
-function spawnEnder(link) {
+async function spawnEnder(link, job) {
+  let child;
   try {
-    const child = spawn(process.execPath, [HOOK_FILE, "ender", link.sessionId, link.origin, String(link.watcherPid)], {
+    child = spawn(process.execPath, [HOOK_FILE, "ender", link.sessionId, link.origin, String(link.watcherPid)], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
       env: process.env,
       cwd: process.cwd(),
     });
-    child.on("error", () => {});
-    child.unref();
-    return child.pid ?? null;
   } catch {
     return null;
   }
+  child.on("error", () => {});
+  if (!child.pid) return null;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, ENDER_WRITE_MS);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    child.stdin.on("error", done);
+    child.stdin.end(`${JSON.stringify({ v: 1, ...job })}\n`, done);
+  });
+  child.unref();
+  return child.pid;
 }
 
 /**
@@ -178,8 +207,12 @@ function spawnEnder(link) {
  * #1045i: Claude Code stops the monitor BEFORE it runs SessionEnd, and the
  * watcher removes its link on its way out). Nothing for `/clear` or
  * `/resume`, with no row, or with no Claude Code process id. Prints nothing.
+ * THE TURN END THAT THE EXIT TOOK (0.8.3, #1087i): a headless run kills the
+ * async Stop hook before it starts, so this hook reads the transcript's end
+ * and gives the ender the words of a turn end that no hook posted
+ * (`exitTurnEnd`); the ender posts them first.
  */
-function runEnd(input, dir, key) {
+async function runEnd(input, dir, key) {
   if (!sessionEndsRow(input)) {
     trace("end-skipped");
     return null;
@@ -189,12 +222,16 @@ function runEnd(input, dir, key) {
     return null;
   }
   const live = readLink(dir, key, processAlive);
-  const row = live ?? readHookState(dir, key)?.row ?? null;
+  const state = readHookState(dir, key);
+  const row = live ?? state?.row ?? null;
   if (!row) {
     trace("no-row");
     return null;
   }
-  trace("ender", spawnEnder(row) ? "started" : "not-started", live ? "link" : "row");
+  const transcript = typeof input.transcript_path === "string" ? input.transcript_path : null;
+  const lost = transcript ? exitTurnEnd(state, tail(transcript), process.env) : null;
+  const pid = await spawnEnder(row, lost ? { turnEnded: lost.words, turnAt: lost.at, turnFailed: lost.failed } : { turnEnded: null, turnAt: null, turnFailed: false });
+  trace("ender", pid ? "started" : "not-started", live ? "link" : "row", ...(lost ? ["turn-end"] : []));
   return null;
 }
 
@@ -210,14 +247,33 @@ async function enderMain() {
   const [sessionId, origin, watcherPid] = process.argv.slice(3);
   const claude = claudeKey(process.env);
   const dir = linksDir();
+  // The job (0.8.3): the words of a turn end that the exit took, or none.
+  let job = null;
+  try {
+    job = JSON.parse(await readStdin(ENDER_READ_MS));
+  } catch {
+    job = null;
+  }
   await runEnder(
-    { sessionId, origin, watcherPid: Number(watcherPid), claudePid: claude ? Number(claude) : Number.NaN },
+    {
+      sessionId,
+      origin,
+      watcherPid: Number(watcherPid),
+      claudePid: claude ? Number(claude) : Number.NaN,
+      turnEnded: job && typeof job === "object" && job.v === 1 ? job.turnEnded : null,
+      turnAt: job && typeof job === "object" && job.v === 1 ? job.turnAt : null,
+      turnFailed: job && typeof job === "object" && job.v === 1 ? job.turnFailed === true : false,
+    },
     {
       now: Date.now,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       alive: processAlive,
       mark: async (link) => (await sessionCall(link, "POST", `/api/sessions/${link.sessionId}/end`)).status,
-      linked: (id) => sessionLinked(dir, id, processAlive),
+      // `except`: the look before a retry of a turn end passes over this Claude Code's own link.
+      linked: (id, except) => sessionLinked(dir, id, processAlive, { except }),
+      request: (link, body) => sessionCall(link, "POST", `/api/sessions/${link.sessionId}/state`, { body }),
+      // A StopFailure hook beside SessionEnd may have posted the turn end by now.
+      posted: (at) => turnEndLanded(readHookState(dir, claude)?.endPostedAt, at),
       trace,
     },
   );
@@ -295,15 +351,18 @@ const STOP_CAP_MS = 1350;
 /** The most stdin read: a turn's last message can be long, and the rest is cut. */
 const MAX_STDIN_BYTES = 8 * 1024 * 1024;
 
-function readStdin() {
+/** The hook's stdin, at most `MAX_STDIN_BYTES`. With `waitMs`, what came in that time (the ender's job). */
+function readStdin(waitMs = 0) {
   return new Promise((resolve) => {
     const chunks = [];
     let bytes = 0;
+    const done = () => resolve(Buffer.concat(chunks).toString("utf8"));
+    if (waitMs > 0) setTimeout(done, waitMs).unref();
     process.stdin.on("data", (chunk) => {
       bytes += chunk.length;
       if (bytes <= MAX_STDIN_BYTES) chunks.push(chunk);
     });
-    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("end", done);
     process.stdin.on("error", () => resolve(""));
   });
 }
@@ -537,7 +596,7 @@ function onStop(fn) {
 
 async function main() {
   const event = process.argv[2];
-  // The ender (0.8.2) is no hook of hooks.json: `end` starts it, with no stdin.
+  // The ender (0.8.2) is no hook of hooks.json: `end` starts it, with its job on stdin (0.8.3).
   if (event === "ender") return enderMain();
   // Nor is the interrupt's waiter (0.8.2): `interrupt` starts it, with its job on stdin.
   if (event === "waiter") return waiterMain();
@@ -575,7 +634,7 @@ async function main() {
   }
   if (notClaudeCode(process.env, input)) return null;
   if (event === "maker") return runMaker(input, dir, key);
-  if (event === "end") return runEnd(input, dir, key);
+  if (event === "end") return await runEnd(input, dir, key);
   const out = await runHook(event, input, hookDeps(dir, key));
   // Only the request hook prints, and only a decision object.
   return event === "request" && out && typeof out === "object" ? out : null;

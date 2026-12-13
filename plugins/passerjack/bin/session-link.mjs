@@ -160,13 +160,20 @@ export function linkedElsewhere(dir, key, sessionId, { lowerThan = null, alive =
  * row (`sessionClientId`), and a mark that lands after that registration
  * would stand on a live session until it registers again.
  *
+ * With `except` (a Claude Code process id), the link of that process does not
+ * count: the ender's look before a retry of a turn end (0.8.3, the review of
+ * release 30) asks for a resume, and the keeper of the process that exited
+ * outlives it by up to one guard tick.
+ *
  * @param {string} dir
  * @param {string} sessionId
  * @param {(pid: number) => boolean} [alive]
+ * @param {{ except?: number | string | null }} [options]
  */
-export function sessionLinked(dir, sessionId, alive = processAlive) {
+export function sessionLinked(dir, sessionId, alive = processAlive, { except = null } = {}) {
   if (typeof sessionId !== "string" || !UUID_RE.test(sessionId)) return false;
-  return liveLinkNames(dir, sessionId, () => true, alive);
+  const skip = except === null || except === undefined ? null : String(except);
+  return liveLinkNames(dir, sessionId, (key) => key !== skip, alive);
 }
 
 /** Whether a link file of a key that `accept` takes names `sessionId` with a running watcher. Never throws. */
@@ -398,9 +405,20 @@ export function processAlive(pid) {
  *     is what the SessionEnd hook marks ended when the link is gone: Claude Code
  *     stops the monitor about 1.4 s BEFORE it runs SessionEnd, and the watcher
  *     removes its link on its way out (walked on Claude Code 2.1.346 and
- *     2.1.334). A session start of a NEW process (`startup`, `resume`) sets it
- *     to null first, so a file of an older process with the same id names
- *     nothing. Ids, an address and a process id: no credential, no text.
+ *     2.1.334). A session start of a NEW session (`startup`, `resume`, and
+ *     from 0.8.3 `fork`) sets it to null first, so a file of an older process
+ *     with the same id names nothing. Ids, an address and a process id: no
+ *     credential, no text.
+ *   - `endPostedAt` (0.8.3, #1087i): the time before which every end of a
+ *     turn counts as sent, or null. A session start `startup`, `resume` or
+ *     `fork` writes the floor (`turnEndFloor` in `hook-core.mjs`): null for a
+ *     new session, else the time of the last turn end in the transcript at
+ *     that start (an older process's), so a fast reply of this process still
+ *     counts when the async start hook runs late. Each end of a turn whose `turn_ended` landed (a
+ *     2xx) moves it up to that hook's start time. The SessionEnd hook and the
+ *     ender post a turn end that the transcript shows only when its line is
+ *     newer (`exitTurnEnd`, `turnEndLanded` in `hook-core.mjs`): a headless
+ *     run kills the async Stop hook before it starts. A time, no text.
  */
 export function hookStatePath(dir, key) {
   return path.join(dir, `${key}.hooks.json`);
@@ -417,7 +435,7 @@ export function hookStatePath(dir, key) {
  * @typedef {{ key: string, toolUseId: string | null, call: string | null }} ReleasedMark
  * @typedef {{ path: string, at: number }} ProgressMark
  * @typedef {{ sessionId: string, origin: string, watcherPid: number }} HeldRow
- * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null, endedAt: number | null, row: HeldRow | null }} HookState
+ * @typedef {{ v: 1, turn: number, requestTurn: number, marks: number, pending: PermissionMark | null, requests: RequestMark[], claims: ShellClaim[], calls: CallMark[], released: ReleasedMark[], keeperAt: number | null, progress: ProgressMark | null, makerAskedAt: number | null, endedAt: number | null, endPostedAt: number | null, row: HeldRow | null }} HookState
  */
 
 /**
@@ -426,7 +444,7 @@ export function hookStatePath(dir, key) {
  * @returns {HookState}
  */
 export function newHookState() {
-  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null, endedAt: null, row: null };
+  return { v: 1, turn: 0, requestTurn: 0, marks: 0, pending: null, requests: [], claims: [], calls: [], released: [], keeperAt: null, progress: null, makerAskedAt: null, endedAt: null, endPostedAt: null, row: null };
 }
 
 /**
@@ -552,6 +570,8 @@ export function parseHookState(value) {
   if (Number.isFinite(value.makerAskedAt) && value.makerAskedAt >= 0) out.makerAskedAt = value.makerAskedAt;
   // The Stop whose turn_ended no tool batch answered yet (0.8.1, the review of #1059i).
   if (Number.isSafeInteger(value.endedAt) && value.endedAt >= 0) out.endedAt = value.endedAt;
+  // The start of the last turn end whose turn_ended landed (0.8.3, #1087i, `exitTurnEnd`).
+  if (Number.isSafeInteger(value.endPostedAt) && value.endPostedAt >= 0) out.endPostedAt = value.endPostedAt;
   // The row that SessionEnd ends when the link is gone (0.8.2, the review of #1045i).
   const h = value.row;
   if (
