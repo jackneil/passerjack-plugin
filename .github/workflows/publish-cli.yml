@@ -1,0 +1,64 @@
+# The passerjack command-line tool's npm publish. It runs in the PUBLIC
+# repository jackneil/passerjack-plugin (scripts/publish-plugin.mjs --with-cli
+# writes this file there as .github/workflows/publish-cli.yml), because npm
+# attaches provenance only to a package published from a public repository
+# by a trusted publisher. No npm token anywhere: npm trusted publishing with OIDC.
+# It runs on a cli-v<version> tag only, and the npm-publish environment needs
+# the owner's approval. Every action is pinned by its commit.
+name: publish-cli
+
+on:
+  push:
+    tags: ["cli-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        node: ["18", "24"]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Every file of the package parses
+        run: for f in npm/bin/*.mjs npm/bridge/*.mjs npm/setup/*.mjs npm/setup/*.cjs npm/cli/*.mjs; do node --check "$f"; done
+      - name: The tool starts in an empty home folder
+        working-directory: npm
+        run: |
+          HOME="$(mktemp -d)" node cli/passerjack.mjs version
+          HOME="$(mktemp -d)" node cli/passerjack.mjs help
+      - name: The tag is the package's version
+        run: test "cli-v$(node -p "require('./npm/package.json').version")" = "$GITHUB_REF_NAME"
+      - name: The package has no dependency and no install script
+        run: node -e 'const p=require("./npm/package.json"); for (const k of ["dependencies","optionalDependencies","peerDependencies","scripts"]) if (p[k] && Object.keys(p[k]).length) { console.error(k); process.exit(1); }'
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: npm 11.5.1 or later (trusted publishing)
+        run: node -e 'const v=require("child_process").execFileSync("npm",["--version"],{encoding:"utf8"}).trim().split(".").map(Number); if (v[0]<11||(v[0]===11&&(v[1]<5||(v[1]===5&&v[2]<1)))) { console.error("npm "+v.join(".")); process.exit(1); }'
+      - name: The packed files are exactly the files list
+        working-directory: npm
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node -e 'const p=require("./package.json"); const got=require(process.env.RUNNER_TEMP+"/pack.json")[0].files.map(f=>f.path); const ok=(f)=>f==="package.json"||p.files.some(e=>e.endsWith("/")?f.startsWith(e):f===e); const bad=got.filter(f=>!ok(f)); if (bad.length) { console.error(bad.join("\n")); process.exit(1); }'
+      - name: Publish with provenance
+        working-directory: npm
+        run: npm publish --provenance --access public
