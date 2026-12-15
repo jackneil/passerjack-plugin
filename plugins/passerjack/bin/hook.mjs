@@ -121,7 +121,7 @@ import { makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.8.3";
+const VERSION = "0.8.4";
 
 /** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
 const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");
@@ -723,17 +723,31 @@ function hookDeps(dir, key) {
   };
 }
 
+/**
+ * Leave by letting the event loop drain, never by process.exit() at once
+ * (0.8.4, passerjack-plugin#1): on Windows an exit right after a fetch aborts
+ * in libuv ("Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file
+ * src\win\async.c, line 94", exit code 127), 40 of 40 runs on Node 24.19, and
+ * Claude Code shows "hook failed". The unref'd timer exits only when something
+ * still holds the loop, at most `DRAIN_CAP_MS` later.
+ */
+const DRAIN_CAP_MS = 3000;
+function leave() {
+  process.exitCode = 0;
+  setTimeout(() => process.exit(0), DRAIN_CAP_MS).unref();
+}
+
 main().then(
   (decision) => {
     // The request hook's decision and the maker hook's input, the two hooks
     // that print (both SYNCHRONOUS in hooks.json).
-    // ONE line, and the exit only once it is written: on a pipe, an exit
+    // ONE line, and the leave only once it is written: on a pipe, an exit
     // ahead of the write could drop the decision.
-    if (decision) process.stdout.write(`${JSON.stringify(decision)}\n`, () => process.exit(0));
-    else process.exit(0);
+    if (decision) process.stdout.write(`${JSON.stringify(decision)}\n`, leave);
+    else leave();
   },
   (err) => {
     trace("hook-threw", err instanceof Error ? err.name : "error");
-    process.exit(0);
+    leave();
   },
 );
