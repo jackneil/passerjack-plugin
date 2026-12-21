@@ -6,7 +6,7 @@
  *
  * Two kinds of change (D2). A PROGRAM CHANGE runs the program's own command
  * by its absolute path (`claude mcp add`, `codex mcp add`, `gemini mcp add`,
- * `grok mcp add`); the program owns its format and its own concurrency, and
+ * `grok mcp add`, `agy mcp add`); the program owns its format and its own concurrency, and
  * the undo is its own remove command. A FILE CHANGE is an edit by the engine
  * (the strict merge, the text insert, a file of PasserJack's own). The tool
  * NEVER edits `~/.claude.json` or `~/.claude/settings.json` by hand: Claude
@@ -84,15 +84,28 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         program: "codex",
         folders: [dir],
         mcp: { kind: "program", add: ["mcp", "add", "passerjack", "--url", mcpUrl], remove: ["mcp", "remove", "passerjack"], has: ["mcp", "get", "passerjack"] },
+        // With the PasserJack plugin on, `codex mcp get passerjack` answers 0 for the plugin's own server: only this
+        // table says whether `codex mcp add` added one (`entryThere` in `native.mjs`).
+        mcpTable: { kind: "toml", file: path.join(dir, "config.toml"), table: "mcp_servers.passerjack" },
         hooks: "codex",
+        nativePlugin: true,
         needsYou: ["open Codex, type /hooks and trust the PasserJack hooks (again after each change to a hook)"],
+        // `codex mcp add` writes the entry, then opens the MCP sign-in in a browser and waits for it (Codex 0.179.0,
+        // read on 2026-12-21): the shell says so before it runs the command, because the command can wait minutes.
+        mcpSignIn: "Codex opens a browser tab for the MCP sign-in now. Sign in there. If you do not, run codex mcp login passerjack later",
       };
     }
     case "gemini":
       return {
         label: "Gemini CLI",
         program: "gemini",
-        folders: [p(".gemini")],
+        // Antigravity makes ~/.gemini too (its ~/.gemini/config, ~/.gemini/antigravity), so the folder and the folder of
+        // settings.json are no sign of Gemini CLI: `install --all` wrote Gemini CLI's hooks on a computer with agy only.
+        // The signs are the files that Gemini CLI itself writes there (`installation_id` on each run, the sign-in files;
+        // `Storage` in gemini-cli `packages/core/src/config/storage.ts`, read on 2026-12-21), or PasserJack's own hooks
+        // in settings.json (`presentBy`, plan.mjs).
+        folders: [p(".gemini", "installation_id"), p(".gemini", "google_accounts.json"), p(".gemini", "oauth_creds.json")],
+        presentBy: "files",
         mcp: {
           kind: "program",
           add: ["mcp", "add", "--scope", "user", "--transport", "http", "passerjack", mcpUrl],
@@ -119,7 +132,7 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         label: "Copilot",
         program: "copilot",
         folders: [dir],
-        mcp: { kind: "none", why: `add the MCP entry from ${origin}/setup/copilot` },
+        mcp: { kind: "none", why: `add the MCP entry from ${origin}/setup/copilot-cli` },
         hooks: "copilot",
         needsYou: ["in VS Code or Copilot CLI, allow the PasserJack hooks when Copilot asks"],
       };
@@ -146,7 +159,11 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         program: "grok",
         folders: [p(".grok")],
         mcp: { kind: "program", add: ["mcp", "add", "--transport", "http", "passerjack", mcpUrl], remove: ["mcp", "remove", "passerjack"], has: null },
+        // `grok mcp add` writes this table (read in a new home on 2026-12-21); with the plugin on, only it says whether
+        // the tool's entry is there beside the plugin's server, and `grok mcp remove` answers 1 when it is not.
+        mcpTable: { kind: "toml", file: p(".grok", "config.toml"), table: "mcp_servers.passerjack" },
         hooks: "grok",
+        nativePlugin: true,
         needsYou: ["run grok login, then sign in to passerjack from /mcps in Grok Build"],
       };
     case "kilo":
@@ -165,6 +182,24 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         hooks: "kilo",
         writesWhileRunning: { program: "Kilo Code", names: ["kilo"] },
         needsYou: ["press Connect when Kilo Code asks for the PasserJack sign-in"],
+      };
+    case "antigravity":
+      // agy has no `mcp get`: `has` is its list, and `hasRead` reads the row of `passerjack` in it (`entryThere`).
+      // Its settings are under `~/.gemini/config` (the hooks too, `makeTargets`), not Gemini CLI's `~/.gemini`.
+      return {
+        label: "Antigravity",
+        program: "agy",
+        folders: [p(".gemini", "config")],
+        mcp: {
+          kind: "program",
+          add: ["mcp", "add", "passerjack", mcpUrl],
+          remove: ["mcp", "remove", "passerjack"],
+          has: ["mcp", "list"],
+          hasRead: { kind: "list", name: "passerjack" },
+        },
+        hooks: "antigravity",
+        nativePlugin: true,
+        needsYou: ["in agy open /mcp (or /plugin), expand passerjack and choose Sign in"],
       };
     default:
       if (!HARNESS_ORDER.includes(harness)) return null;

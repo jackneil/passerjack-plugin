@@ -1,5 +1,20 @@
 # The passerjack command-line tool
 
+Quick start (Node.js 18 or later):
+
+1. `npx passerjack@1.0.2 install --all --dry-run` shows what the tool would change for each program on this computer, and changes nothing.
+2. `npx passerjack@1.0.2 install --all` makes those changes, after you agree.
+3. `npx passerjack@1.0.2 sign-in` signs this computer in to PasserJack in a browser.
+
+Then do the steps that only you can do, in each program:
+
+- Codex: type `/hooks` and trust the PasserJack hooks. Do this again after each update of the PasserJack plugin, because Codex does not run a plugin's hooks after an update until you trust them again. `codex mcp add` opens a browser tab for the MCP sign-in: sign in there, or run `codex mcp login passerjack` later.
+- Claude Code: press Connect for the MCP sign-in and for the plugin's sign-in, then type `/reload-plugins`.
+- Grok Build: run `grok login`, then sign in to passerjack from `/mcps`.
+- Antigravity: in `agy`, open `/mcp` (or `/plugin`), expand passerjack and choose Sign in.
+
+Then run `npx passerjack@1.0.2 doctor`.
+
 CAUTION: `--fix`, `install`, `update`, `remove`, `undo` and `uninstall` change the settings files of other programs. Do a dry run first (`--dry-run`). Read what it says before you agree.
 
 The `passerjack` tool sets up PasserJack on one computer: the Claude Code plugin, the hooks and the MCP entry of each agent harness, and one sign-in for the computer. It also checks the setup and repairs it. It needs Node.js 18 or later, and it has no dependencies. Run it with Node from its folder (the npm package, or a copy of the plugin's source), or with npx and an exact version:
@@ -13,7 +28,7 @@ The published Claude Code plugin does not carry the tool (`cli/` and `setup/*.mj
 
 | Command | What it does |
 | --- | --- |
-| `doctor [--harness <name>]... [--offline] [--json]` | Checks the setup and changes nothing. |
+| `doctor [--harness <name>]... [--offline] [--json]` | Checks the setup and changes nothing. `--offline` does not ask the npm registry or Codex. |
 | `doctor --fix [--dry-run] [--yes]` | Checks, then does each fix that it can do. |
 | `status [--json]` | Shows the sign-in and the sessions of this computer. |
 | `sign-in [--relay <address>] [--port <n>] [--key-file <path>] [--key-stdin]` | Signs this computer in, in a browser or with a key from a file. |
@@ -26,11 +41,22 @@ The published Claude Code plugin does not carry the tool (`cli/` and `setup/*.mj
 | `uninstall [--remove-changes]` | Removes PasserJack from this computer. |
 | `version`, `help [<command>]` | Shows the versions, or the usage of a command. |
 
-The harness names are `claude-code`, `codex`, `gemini`, `cursor`, `copilot`, `opencode`, `grok` (Grok Build), `kilo`, `goose`, `junie`, `devin`, `continue`, `windsurf`, `antigravity`, `amp`, `cline` and `vibe`.
+The harness names are `claude-code`, `codex`, `gemini`, `cursor`, `copilot`, `opencode`, `grok` (Grok Build), `kilo`, `goose`, `junie`, `devin`, `continue`, `windsurf`, `antigravity` (Antigravity, the `agy` program), `amp`, `cline` and `vibe`.
 
 Each change makes a change record in the PasserJack folder (`~/.config/passerjack/changes/` on macOS and Linux, `<home>\AppData\Local\PasserJack\changes\` on Windows). A record keeps the exact bytes of each file before the change, so `undo` can put them back. The records stay until you delete them with `changes remove`. They are copies of settings files, which can hold keys: do not send them to anybody. `undo` refuses when a file changed after the change. Then use `remove`, which takes out only the PasserJack entries. `changes remove` first removes the temporary files that a change left beside its target. It keeps a record while a file that the change left there is still there, and it names that file. It also deletes the record of a change that did not finish. When `undo <id>` refuses such a record, run `remove` for that program, then `changes remove <id>`.
 
 Cursor, Gemini CLI and Kilo Code write their settings files while they run. Close the program before a change to its file. While the program runs, `install` and `remove` refuse when its file needs a change. `update` does not change that file: it changes the other files, and it names the file that it did not change. A file that needs no change is not refused.
+
+THE PASSERJACK PLUGIN OF CODEX, GROK BUILD AND ANTIGRAVITY. From plugin 0.8.6 each of these programs can install PasserJack as a plugin of its own (`codex plugin add`, `grok plugin install`, `agy plugin install`). The plugin adds the hooks and the MCP entry. The tool never adds a second set of hooks beside the plugin:
+
+- `install` reads first whether the plugin is there and on. For Codex it reads `~/.codex/config.toml` and the plugin's folder in `~/.codex/plugins/cache/`. For Grok Build it runs `grok inspect --json`, else it reads `~/.grok/installed-plugins/`. For Antigravity it runs `agy plugin list --json`, else it reads `~/.gemini/config/plugins/passerjack/`. When the plugin has hooks of its own, `install` adds nothing for that program and says so.
+- An older plugin with no hooks of its own (a Codex plugin from before 0.8.6, or a copy that `agy plugin install` made from the Claude Code plugin) does not stop `install`. The tool adds its hooks and tells you to update the plugin.
+- `doctor` names the hooks or the MCP entry that `install` added beside the plugin, with the fix `passerjack remove <harness>`. That command takes out only what the tool added. It does not touch the plugin.
+
+THE TRUST OF THE CODEX PLUGIN'S HOOKS. Codex keeps the trust of a plugin hook against a hash of the whole plugin. After each update of the plugin, Codex runs none of its hooks until you trust them again in `/hooks`, and it does not tell you. `doctor` checks this in two ways:
+
+- Without `--offline`, it asks Codex itself. It starts `codex app-server` in a new temporary folder that holds a copy of the plugin and of the plugin's trust entries from `~/.codex/config.toml`, and nothing else from that file. It reads the trust of each PasserJack hook, stops the program and deletes the folder. It never starts Codex on `~/.codex`. This read sees a hook that you did not trust, and a trust that an update made out of date. Codex can connect to its own servers when it starts, so `--offline` does not do this read.
+- With `--offline`, or when Codex does not answer in 10 seconds, it reads `~/.codex/config.toml`. This read sees a hook that you never trusted. It cannot see a trust that an update made out of date, so `doctor` then tells you to trust the hooks again after each update.
 
 With no terminal (an agent's Bash tool or a script), a command that changes files needs `--yes`. The tool never writes a key into the file of another program. It sends no usage data.
 
@@ -88,6 +114,14 @@ The tool prints only these lines. A value in angle brackets is filled in:
 - `<harness> <part>: refused, claude did not list its marketplaces. needs you: update Claude Code, then run the command again`
 - `<harness> <part>: added, with another address than <origin>. needs you: run passerjack remove <harness>, then passerjack install <harness>`
 - `<harness>: not on this computer`
+- `<harness>: the PasserJack plugin in <program> adds the hooks and the MCP entry, so install adds nothing`
+- `<harness> plugin: an older PasserJack plugin, with no hooks of its own. needs you: update it in <program>, then run passerjack remove <harness>`
+- `<harness> hooks: added by passerjack install beside the hooks of the plugin, so each hook runs two times. fix: passerjack remove <harness>`
+- `<harness> mcp: added by passerjack install beside the server of the plugin. fix: passerjack remove <harness>`
+- `codex hooks: not trusted, so Codex does not run them. needs you: open Codex, type /hooks and trust the PasserJack hooks`
+- `codex hooks: the plugin changed after you trusted its hooks, so Codex does not run them. needs you: open Codex, type /hooks and trust the PasserJack hooks again`
+- `codex hooks: trusted once, not checked after the last update of the plugin. needs you: after each update of the plugin, open Codex, type /hooks and trust the PasserJack hooks again`
+- `codex hooks: trust not checked. needs you: after each update of the plugin, open Codex, type /hooks and trust the PasserJack hooks again`
 - `<harness>: <a line of the engine>`
 - `change: <id>`
 - `change: <harness> <part> (dry run, nothing written)`

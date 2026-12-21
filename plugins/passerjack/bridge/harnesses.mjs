@@ -598,14 +598,27 @@ export const HARNESSES = {
   antigravity: {
     label: "Antigravity",
     reported: "antigravity",
-    silent: "",
+    // "Hook commands ... must output their result as a JSON object on stdout",
+    // "parsed strictly with protojson" (hooks.md of agy 1.6.1): an empty
+    // stdout is not a JSON object, so the hook prints `{}`, as for Gemini CLI.
+    silent: "{}",
     deliver: "decision",
     ride: false,
     cap: 3,
     events: {
       SessionStart: (j) => ev("session_start", agyKey(j)),
+      // A finished turn is `NO_TOOL_CALL` ("Normal turn completion", agy 1.6.1)
+      // or no reason at all. Every other reason (`MAX_INVOCATIONS`,
+      // `MAX_FORCED_INVOCATIONS`, `MAX_TOKEN_BUDGET_EXCEEDED`, `ERROR`,
+      // `USER_CANCELED`, `TERMINAL_STEP_TYPE`, `TERMINAL_CUSTOM_HOOK`,
+      // `INJECTED_RESPONSE`) is not, and is ignored. Until 2026-12-21 the
+      // filter took `model_stop`, a word that the agy binary does not hold,
+      // so every real turn end was dropped. `continuationActive` says that a
+      // Stop hook already continued this turn (the bridge's per-turn cap).
       Stop: (j) =>
-        j.terminationReason !== undefined && j.terminationReason !== "model_stop" ? null : ev("turn_end", agyKey(j)),
+        j.terminationReason !== undefined && j.terminationReason !== "NO_TOOL_CALL"
+          ? null
+          : ev("turn_end", { ...agyKey(j), stopActive: j.continuationActive }),
     },
     // `decision: "continue"` + reason "re-enter the execution loop".
     turnEnd: (text) => json({ decision: "continue", reason: text }),

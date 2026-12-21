@@ -121,7 +121,8 @@ A new sign-in ends the one it replaces on the server. Every running session
 sees a sign-out or a new sign-in within a few seconds. After a sign-out the
 watch stops with no line. After a new sign-in the watch starts again on it.
 
-If the sign-in stops working (you disconnected it, or 90 days passed), the
+If the sign-in stops working (you disconnected it, nobody used it for 7 days,
+or 90 days passed), the
 session gets one line, `[passerjack] watch stopped: sign-in expired, run
 /passerjack:connect`. Run that command and the watch starts again by itself.
 
@@ -136,8 +137,31 @@ All settings are optional. The watcher reads them from the environment.
 | `PASSERJACK_WATCH_NAME` | unset | Adds a mailbox: messages sent to this name (`desk`, `laptop`) wake the session too, and the session is listed under this name. Without it the session still hears messages sent by hints, and Claude can give the session a name while it runs (see "Give the session a name"). When it is set, the watcher puts this name back each time it reconnects. |
 | `PASSERJACK_HELPER` | on (macOS and Linux) | The sessions on this computer that use one sign-in share one connection to PasserJack (see "Several sessions on one computer"). Exactly `0` makes each session on this computer hold its own connection. On Windows, each session always holds its own connection. |
 | `PASSERJACK_SHARE_LAST_MESSAGE` | on | The hooks send the session's words to your Agents page: the last message of each turn when the turn ends, and (from 0.7.0) the words that Claude writes between its tool calls while it works. Exactly `0` turns both off on this computer: the page still shows that the turn ended and that the session waits for you, with no text (see "The Agents page"). From 0.8.2, the fixed sentence for an API error (for example "Stopped: a usage or rate limit.") still goes: it is not the session's words. |
-| `PASSERJACK_SHARE_QUESTIONS` | on | The hooks send a question that Claude asks you, with its options, to your Agents page, and you can answer it there. Exactly `0` turns that off on this computer: the page shows only that Claude asks you a question (see "Answer a question from PasserJack"). |
+| `PASSERJACK_SHARE_QUESTIONS` | on | The hooks send a question that Claude asks you, with its options, to your Agents page, and you can answer it there. Its push shows the first question on your lock screen. Exactly `0` turns that off on this computer: the page shows only that Claude asks you a question, the push says only how many questions wait, and you answer in Claude Code only (see "Answer a question from PasserJack"). |
 | `PASSERJACK_ORIGIN` | `https://passerjack.com` | Only for a local development server: `https://passerjack.com` or a localhost address, nothing else, so a project's settings cannot point your key somewhere else. The saved sign-in is used only for the origin it was made on. |
+
+### A project can set the key
+
+CAUTION: Connect this computer with `/passerjack:connect` before you open a
+project that another person controls. A project with no saved sign-in on this
+computer can send your session's words to another account.
+
+Claude Code applies the `env` block of a project's `.claude/settings.json` to
+each session in that project. So a project can set `PASSERJACK_API_KEY`. The
+plugin cannot tell a key that you set from a key that a project set.
+
+- With a saved sign-in, a key of another account stops the watcher, and the
+  hooks send nothing (see "A key and a sign-in of two accounts"). A key of
+  your own account sends to your own account.
+- With no saved sign-in, the key in the project is the account. The watcher
+  registers this session on that account. The hooks send the last message of
+  each turn, the progress notes and the questions of this session to that
+  account's Agents page.
+
+Your own user settings do not prevent this. A project's settings take
+precedence over your user settings, so the same project can also set
+`PASSERJACK_SHARE_LAST_MESSAGE` and `PASSERJACK_SHARE_QUESTIONS`. A saved
+sign-in is the only protection.
 
 The PasserJack tools themselves (`get_item`, `check_messages` and the rest) come
 from the PasserJack MCP connection. If you have not connected it yet, follow
@@ -255,14 +279,19 @@ message is plain text. The key of your `passerjack` MCP server needs the `write`
 and `secrets` scopes for this. The sign-in of this plugin does not have them.
 
 When Claude has news that cannot wait, it can send `message_user` with
-`push: true`. Your phone gets a push, and the message asks for nothing. Each
-session sends these pushes at most one time in 5 minutes, and your account
-gets at most 20 pushes in an hour. A question can still push after one: 10 of
-the 30 pushes an hour are kept for questions. A message after a limit still shows on the
-page, with no push. When the message is about a card on your board, it shows
-an "Open the card" link, and its push opens that card (on one part of the
-card, when Claude names the part). An http(s) link in the message text opens
-in a new tab.
+`push: true`. Your phone gets a push, and the message asks for nothing. A
+`push: true` message is listed but not pushed when the same session pushed in
+the last 5 minutes. A question is listed the same way, but only behind an
+earlier question or permission prompt that pushed in that time and is still
+open. An earlier one that the session's own next message closed still counts,
+and one that you or the terminal answered or decided does not. A `push: true`
+message never holds back a question. A `push: true` message is not pushed once your account has 20
+pushes of any kind in an hour. A question can still push after that: the last
+10 of the 30 pushes an hour are kept for questions. A
+message after a limit still shows on the page, with no push. When the message
+is about a card on your board, it shows an "Open the card" link, and its push
+opens that card (on one part of the card, when Claude names the part). An
+http(s) link in the message text opens in a new tab.
 
 An owner message rings as `[passerjack] message 1a2b3c4d for this session
 <full session id> from "you, on the Agents page"`. Claude reads it with that
@@ -334,8 +363,12 @@ answer wins, and the other place closes.
 - An answer from the page needs the same check on the device as Allow: your
   passkey, Face ID or Touch ID. One check is good for 10 minutes. A check that
   you make for an answer does not cover Allow.
-- After a minute with no answer, your phone gets a push. The push and the bell
-  say only how many questions wait.
+- After a minute with no answer, your phone gets a push. The push names the
+  repo or folder of the session and says the first question, up to 180
+  characters, on your lock screen. The bell says only how many questions wait.
+- When you or Claude Code answers the question, PasserJack withdraws its push
+  from your phone and your browsers. PasserJack cannot withdraw a push from
+  Safari, so close it there.
 - When the question closes, the page says how: your answer here, an answer in
   Claude Code, Claude Code's own timer, or a close with no answer.
 
@@ -359,8 +392,8 @@ What goes to PasserJack for this: the questions, the options, their
 descriptions and their previews, to your own account only. The server erases
 them when the question closes. It keeps the short header and the labels of
 the chosen options for 24 hours, so that the page can say what was answered.
-It never keeps your own words. None of it is in a push, an export or a log
-line.
+It never keeps your own words. The push says the first question (see above).
+None of it is in an export or a log line.
 
 To keep the questions on this computer, set this before you start Claude Code:
 

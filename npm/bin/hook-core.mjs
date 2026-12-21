@@ -3344,8 +3344,17 @@ async function postPermission(deps, claimedLink, mark) {
  * session gets the agent bridge's own hooks from its setup page, so these
  * hooks stay silent there: `GROK_SESSION_ID` in the environment, or a
  * `hookEventName` field (Claude Code never sends one), means another harness.
+ *
+ * Codex (0.8.6) installs a Claude Code marketplace's plugin too, and runs
+ * this `hooks/hooks.json` when no `.codex-plugin` overlay names its own
+ * hooks file. Its payload is snake_case, as Claude Code's is, so two more
+ * signals: `PLUGIN_ROOT` in the environment (Codex sets it for a plugin
+ * hook; Claude Code sets only `CLAUDE_PLUGIN_ROOT`) or a `turn_id` field
+ * (Codex sends it; Claude Code does not). A Codex session gets the agent
+ * bridge's hooks from `codex/hooks.json` of this plugin, or from the setup.
  */
 export function notClaudeCode(env, input) {
   if ((env.GROK_SESSION_ID ?? "").trim() !== "") return true;
-  return Boolean(input && typeof input === "object" && "hookEventName" in input);
+  if ((env.PLUGIN_ROOT ?? "").trim() !== "") return true;
+  return Boolean(input && typeof input === "object" && ("hookEventName" in input || "turn_id" in input));
 }

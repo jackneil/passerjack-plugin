@@ -1,0 +1,18 @@
+{
+  "name": "passerjack",
+  "displayName": "PasserJack",
+  "description": "PasserJack for Antigravity: the PasserJack MCP server for your board, and the hooks that let the PasserJack Agents page see this session and give it the messages that you send it there.",
+  "version": "0.8.6",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Jack Neil",
+    "url": "https://passerjack.com"
+  },
+  "homepage": "https://passerjack.com",
+  "repository": "https://github.com/jackneil/passerjack-plugin",
+  "suggestedPrompts": [
+    "Show my newest PasserJack items",
+    "Save this snippet to PasserJack",
+    "Check PasserJack for messages for this session"
+  ]
+}

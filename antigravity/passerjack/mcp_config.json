@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "passerjack": {
+      "url": "https://passerjack.com/api/mcp"
+    }
+  }
+}

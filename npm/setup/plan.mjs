@@ -22,6 +22,9 @@ import path from "node:path";
 import { linkOf, prepareFile, realPathOf } from "./changes.mjs";
 import { harnessFacts, mcpFileOf } from "./catalog.mjs";
 
+/** The bridge in a hook command, in a settings file as written (a JSON string doubles each Windows backslash). */
+const BRIDGE_IN_TEXT = /agent-bridge[\\/]+bridge[\\/]+bridge\.mjs/;
+
 const require = createRequire(import.meta.url);
 const { SetupStop, stop, plainText, inForm, textFormOf, roundTrips } = require("./files.cjs");
 const { makeTargets, harnessHome } = require("./targets.cjs");
@@ -446,7 +449,19 @@ export function planHarness({ harness, command, ctx, programPath, noMcp = false 
   const program = facts.program ? programPath(facts.program) : null;
   const t = facts.hooks ? targets[facts.hooks] : null;
   const hookDir = t ? path.dirname(t.kind === "own" ? t.files()[0].path : t.file()) : null;
-  const present = Boolean(program) || facts.folders.some((d) => fs.existsSync(d)) || (hookDir !== null && harness !== "claude-code" && fs.existsSync(hookDir));
+  // A harness whose folder another program makes too (`presentBy: "files"`, Gemini CLI's ~/.gemini) counts by its own
+  // files, or by PasserJack's hooks in its hooks file, so `doctor` and `update` still see an install of before.
+  const ourHooksThere = () => {
+    try {
+      return t.kind !== "own" && BRIDGE_IN_TEXT.test(fs.readFileSync(t.file(), "utf8"));
+    } catch {
+      return false;
+    }
+  };
+  const present =
+    Boolean(program) ||
+    facts.folders.some((d) => fs.existsSync(d)) ||
+    (facts.presentBy === "files" ? t !== null && ourHooksThere() : hookDir !== null && harness !== "claude-code" && fs.existsSync(hookDir));
   const parts = [];
   const notes = [];
   if (!noMcp) {
@@ -460,6 +475,8 @@ export function planHarness({ harness, command, ctx, programPath, noMcp = false 
           args: command === "remove" ? facts.mcp.remove : facts.mcp.add,
           undoArgs: command === "remove" ? facts.mcp.add : facts.mcp.remove,
           has: facts.mcp.has,
+          // How `has` is read (`entryThere` in `native.mjs`): Antigravity's list, by the row of `passerjack`.
+          ...(facts.mcp.hasRead ? { hasRead: facts.mcp.hasRead } : {}),
           // The answer of `has` that leaves the undo nothing to do: a remove is undone by an add, which an entry that
           // is there again needs no more; an add by a remove, which an entry that is gone needs no more (M64 SEC-02).
           nothingToUndoWhen: command === "remove" ? "present" : "absent",
@@ -511,14 +528,36 @@ export function planHarness({ harness, command, ctx, programPath, noMcp = false 
  * program part, a file part with bytes to write), so the caller knows that
  * there is something to apply without reading the lines.
  *
+ * `passedOver` holds the program parts that the run passes over, each with
+ * the run's own line (`<label>: already added` or `not added`, read by the
+ * caller with the run's own function): the dry run prints that line and no
+ * `program change:` for them (1.0.1: `install claude-code` said it would run
+ * `claude plugin install` and asked, and the run then passed over all of it).
+ *
+ * ONE LINE OF NOTHING FOR EACH LABEL, as the run prints one line for each
+ * label: `<label>: already added` (or `not added`) only when no part of that
+ * label changes or is refused (1.0.1: the bridge printed twelve `adds:` lines
+ * and then `bridge files: already added` for its `origin.txt` part).
+ *
  * @param {any} plan
  * @param {{ platform?: string, running?: (part: any) => boolean, onRefusal?: (part: any, lines: string[]) => void,
- *   onChange?: (part: any) => void }} [options]
+ *   onChange?: (part: any) => void, passedOver?: Map<any, string> }} [options]
  */
-export function dryRunLines(plan, { platform = process.platform, running = () => false, onRefusal = () => {}, onChange = () => {} } = {}) {
+export function dryRunLines(plan, { platform = process.platform, running = () => false, onRefusal = () => {}, onChange = () => {}, passedOver = new Map() } = {}) {
   const lines = [];
+  /** The one line of nothing of each label, by its index in `lines`, and the labels with a part that is not nothing. */
+  const nothingAt = new Map();
+  const busy = new Set();
+  const nothing = (label, line) => {
+    if (!nothingAt.has(label)) nothingAt.set(label, lines.push(line) - 1);
+  };
   for (const part of plan.parts) {
     if (part.kind === "program") {
+      if (passedOver.has(part)) {
+        nothing(part.label, passedOver.get(part));
+        continue;
+      }
+      busy.add(part.label);
       lines.push(`program change: ${part.label}, would run: ${[part.program, ...part.args].join(" ")}`);
       onChange(part);
       continue;
@@ -527,6 +566,7 @@ export function dryRunLines(plan, { platform = process.platform, running = () =>
     const via = linkOf(part.path);
     const prepared = prepareFile(part, real, { platform, running: () => running(part) });
     if (prepared.refuse) {
+      busy.add(part.label);
       lines.push(`change: ${part.label} (dry run, nothing written)`, `file: ${real}`);
       if (via) lines.push(`file: a link to ${real}, the change goes there`);
       lines.push(...prepared.refuse);
@@ -534,13 +574,14 @@ export function dryRunLines(plan, { platform = process.platform, running = () =>
       continue;
     }
     if (prepared.nothing) {
-      lines.push(`${part.label}: ${plan.command === "remove" ? "not added" : "already added"}`);
+      nothing(part.label, `${part.label}: ${plan.command === "remove" ? "not added" : "already added"}`);
       continue;
     }
     const { before, next } = prepared;
     // The engine's own check, as `applyChange` runs it: a dry run never says yes to a change that the run
     // stops with exit 10 (the shell answers a throw with exit 10 too).
     if (next.bytes && part.check && !part.check(before, next.bytes)) throw new Error("the engine's own check of a dry run failed");
+    busy.add(part.label);
     onChange(part);
     lines.push(`change: ${part.label} (dry run, nothing written)`);
     lines.push(`file: ${real}, ${before === null ? 0 : before.length} bytes, mode ${modeText(real)}`);
@@ -548,5 +589,6 @@ export function dryRunLines(plan, { platform = process.platform, running = () =>
     if (before !== null) lines.push("backup: would be saved in a new change record");
     lines.push(...part.describe(before));
   }
-  return lines;
+  const drop = new Set([...nothingAt].filter(([label]) => busy.has(label)).map(([, at]) => at));
+  return lines.filter((_, at) => !drop.has(at));
 }

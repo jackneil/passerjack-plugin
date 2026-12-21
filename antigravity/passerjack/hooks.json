@@ -1,0 +1,18 @@
+{
+  "passerjack": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./bridge/bridge.mjs antigravity SessionStart",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./bridge/bridge.mjs antigravity Stop",
+        "timeout": 15
+      }
+    ]
+  }
+}

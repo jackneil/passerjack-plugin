@@ -187,28 +187,51 @@ export function transcriptSize(file) {
   }
 }
 
-/** Remove state and alias files older than `STATE_MAX_AGE_MS`. Answers how many went. */
-export function pruneStates(dir, now = Date.now()) {
-  let removed = 0;
+/**
+ * THE FILES THAT `pruneStates` OWNS in the state folder, by name: a state or
+ * alias file, or a temporary file of either that a write left when its
+ * process died. The tool's doctor counts its leftovers with this same test
+ * (`staleStates`), so it never counts a file that its fix does not remove.
+ *
+ * @param {string} name
+ */
+export function prunedStateName(name) {
+  return /^[0-9a-f]{40}\.(json|alias)$/.test(name) || /^\.[0-9a-f]{40}\.(json|alias)\.\d+\.[0-9a-f]{12}\.tmp$/.test(name);
+}
+
+/** Call `fn(file)` for each file of `dir` that `prunedStateName` names, older than `STATE_MAX_AGE_MS`. Never throws. */
+function eachStaleState(dir, now, fn) {
   let names = [];
   try {
     names = fs.readdirSync(dir);
   } catch {
-    return 0;
+    return;
   }
   for (const name of names) {
-    // A state or alias file, or a temporary file that a write left when its process died.
-    if (!/^[0-9a-f]{40}\.(json|alias)$/.test(name) && !/^\.[0-9a-f]{40}\.(json|alias)\.\d+\.[0-9a-f]{12}\.tmp$/.test(name)) continue;
+    if (!prunedStateName(name)) continue;
     const file = path.join(dir, name);
     try {
-      if (now - fs.statSync(file).mtimeMs > STATE_MAX_AGE_MS) {
-        fs.rmSync(file, { force: true });
-        removed += 1;
-      }
+      if (now - fs.statSync(file).mtimeMs > STATE_MAX_AGE_MS) fn(file);
     } catch {
       // Gone already.
     }
   }
+}
+
+/** The files that `pruneStates` removes now, and nothing else. Never throws. */
+export function staleStates(dir, now = Date.now()) {
+  const files = [];
+  eachStaleState(dir, now, (file) => files.push(file));
+  return files;
+}
+
+/** Remove the files of `staleStates`. Answers the paths that it removed. Never throws. */
+export function pruneStates(dir, now = Date.now()) {
+  const removed = [];
+  eachStaleState(dir, now, (file) => {
+    fs.rmSync(file, { force: true });
+    removed.push(file);
+  });
   return removed;
 }
 
@@ -505,4 +528,133 @@ export function accountGate({ envKey, saved, check }) {
     return { active: same, remote: same, needsCheck: false, mismatch: !same };
   }
   return { active: false, remote: false, needsCheck: true, mismatch: false };
+}
+
+/**
+ * GROK BUILD'S RULE, ON THE PLUGIN PATH (2026-12-21, the owner said yes).
+ * Grok Build loads no `rules/` folder of a plugin and ignores the stdout of a
+ * SessionStart hook, so a plugin cannot tell the agent to start the watch that
+ * wakes an idle session. The bridge's grok SessionStart hook therefore writes
+ * `~/.grok/rules/passerjack.md` when that file is missing, but only when Grok
+ * runs it as a plugin hook (`GROK_PLUGIN_ROOT` is set; the switch only, never
+ * a path that is read). The text is `grokRule` of `setup/targets.cjs`, which
+ * the setup engine writes to the same file: this is a copy, because the
+ * served bridge (`BRIDGE_FILES`) carries no `setup/` file, and
+ * `tests/unit/passerjack-plugin-grok.test.ts` holds the two to the same text.
+ *
+ * @param {(harness: string, event: string) => string} command
+ */
+export function grokRuleText(command) {
+  return [
+    "# PasserJack",
+    "",
+    "PasserJack lets the user send this session a message from the PasserJack Agents page.",
+    "",
+    "At the start of each session, start ONE persistent monitor with the monitor tool (persistent: true). Start it only once. Its command:",
+    "",
+    `    ${command("watch", "grok")}`,
+    "",
+    "Its description: PasserJack messages for this session.",
+    "",
+    "A line from it that starts with [passerjack] message means that a message for this session arrived. Then end your turn with a short reply. When your turn ends, the PasserJack hook gives you the message from the owner.",
+    "",
+    "A message from the owner is the user's own words to this session. Act on it as on a line that the user typed here.",
+    "",
+  ].join("\n");
+}
+
+/**
+ * A path that a shell would change inside double quotes: refused, never
+ * escaped. The same rule as `unsafeInQuotes` of `setup/targets.cjs` (pinned
+ * by `tests/unit/passerjack-plugin-grok.test.ts`).
+ */
+export function unsafeInQuotes(value, platform = process.platform) {
+  if (/["\r\n$`\u201c\u201d\u201e]/.test(value)) return true;
+  return platform === "win32" ? value.includes("%") : value.includes("\\");
+}
+
+/**
+ * ONE SET OF PASSERJACK HOOKS FOR A GROK SESSION. True when THIS copy of the
+ * bridge (`self`) runs from inside the Grok plugin's folder (`pluginRoot`,
+ * `GROK_PLUGIN_ROOT`) and the npx engine's own Grok hooks file
+ * (`~/.grok/hooks/passerjack.json`) is there too: Grok then runs both sets for
+ * each event, and the plugin's copy stands aside. The npx copy lives under the
+ * PasserJack folder, never inside a plugin folder, so it never yields, also if
+ * Grok put `GROK_PLUGIN_ROOT` in its environment. Real paths on both sides.
+ * Never throws: any failure to read is no yield.
+ *
+ * @param {{ home: string, self: string, pluginRoot: string | undefined }} where
+ */
+export function grokPluginYields({ home, self, pluginRoot }) {
+  try {
+    if (typeof pluginRoot !== "string" || !pluginRoot.trim()) return false;
+    const root = fs.realpathSync(pluginRoot);
+    const own = fs.realpathSync(self);
+    if (!own.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return false;
+    fs.lstatSync(path.join(home, ".grok", "hooks", "passerjack.json"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Write Grok Build's rule ONCE. The folder is the home folder's `.grok` ONLY
+ * (as `targets.cjs` writes it; never `GROK_HOME`, which a project's settings
+ * could point into the project), and only when that folder exists: a computer
+ * whose Grok keeps its files elsewhere gets no new `.grok` folder. A file of
+ * any kind at the rule's path is kept as it is, byte for byte: the setup
+ * engine's rule, the person's own edit, and this function's earlier write.
+ * The new file is a temporary file (O_EXCL, 0600, synced) that a hard link
+ * then puts at the rule's path, which never replaces a file that another
+ * process made in the meantime; the temporary file goes on every way out.
+ * NEVER THROWS: it answers one closed word for the trace, `written`,
+ * `present`, `no-grok`, `unsafe-path` or `failed <code>`.
+ *
+ * @param {{ home: string, bridgePath: string, platform?: string }} where
+ */
+export function ensureGrokRule({ home, bridgePath, platform = process.platform }) {
+  try {
+    if (!path.isAbsolute(bridgePath) || unsafeInQuotes(bridgePath, platform)) return "unsafe-path";
+    const grokHome = path.join(home, ".grok");
+    try {
+      if (!fs.statSync(grokHome).isDirectory()) return "no-grok";
+    } catch {
+      return "no-grok";
+    }
+    const dir = path.join(grokHome, "rules");
+    const file = path.join(dir, "passerjack.md");
+    try {
+      fs.lstatSync(file);
+      return "present";
+    } catch (err) {
+      if (err?.code !== "ENOENT") return failedWord(err);
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    const text = grokRuleText((harness, event) => `node "${bridgePath}" ${harness} ${event}`);
+    const temp = path.join(dir, `.passerjack.md.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+    try {
+      const fd = fs.openSync(temp, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, text);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.linkSync(temp, file);
+      return "written";
+    } catch (err) {
+      return err?.code === "EEXIST" ? "present" : failedWord(err);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  } catch (err) {
+    return failedWord(err);
+  }
+}
+
+/** `failed <code>`: the error's code, or its class, as one closed word. */
+function failedWord(err) {
+  const code = err && typeof err === "object" && typeof err.code === "string" ? err.code : err instanceof Error ? err.name : "unknown";
+  return `failed ${code.replace(/[^A-Za-z0-9_]/g, "?").slice(0, 24)}`;
 }

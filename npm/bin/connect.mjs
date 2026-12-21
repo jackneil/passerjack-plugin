@@ -92,19 +92,52 @@ const KEY_IN_TEXT_RE = /(?<![0-9A-Za-z_])pj_[0-9A-Za-z]{40}(?![0-9A-Za-z])/g;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
 
 /**
+ * The folders where another program installs this plugin's files: Grok
+ * Build (`~/.grok/installed-plugins/<name>-<hash>/`), Codex
+ * (`$CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<version>/`) and
+ * Antigravity (`~/.gemini/config/plugins/<name>/`). Each is a run of folder
+ * names that the path must hold in this order.
+ */
+const OTHER_PLUGIN_FOLDERS = Object.freeze([
+  [".grok", "installed-plugins"],
+  [".codex", "plugins", "cache"],
+  [".gemini", "config", "plugins"],
+]);
+
+/** True when `parts` holds the folder names of `run` one after another. */
+function holdsRun(parts, run) {
+  for (let i = 0; i + run.length <= parts.length; i += 1) {
+    if (run.every((name, j) => parts[i + j] === name)) return true;
+  }
+  return false;
+}
+
+/**
  * Which program this copy of connect signs in for. The agent bridge installs
  * its own copy under an `agent-bridge` folder (`BRIDGE_CONNECT` in
  * `src/lib/agent-bridge-setup.ts`) for Codex, Grok, Gemini and the rest, so
- * the consent screen must not say Claude Code there.
+ * the consent screen must not say Claude Code there. A copy that a plugin of
+ * another program runs says the bridge too (2026-12-21): Grok Build sets
+ * `GROK_PLUGIN_ROOT` and Codex and Antigravity set `PLUGIN_ROOT` for a
+ * plugin's hooks (Claude Code sets neither, only `CLAUDE_PLUGIN_ROOT`), and a
+ * model's shell may get neither, so the folder that the copy is in counts too
+ * (`OTHER_PLUGIN_FOLDERS`). With no `env` (one argument) only the folder
+ * decides. A Grok Build that loads the Claude Code plugin from
+ * `~/.claude/plugins` says the bridge only through `GROK_PLUGIN_ROOT`.
+ *
+ * @param {string} fileUrl
+ * @param {Record<string, string | undefined>} [env]
  */
-export function connectProduct(fileUrl) {
+export function connectProduct(fileUrl, env = {}) {
   let parts = [];
   try {
     parts = decodeURIComponent(new URL(fileUrl).pathname).split(/[\\/]/);
   } catch {
     return "claude-code";
   }
-  return parts.includes("agent-bridge") ? "bridge" : "claude-code";
+  if (parts.includes("agent-bridge")) return "bridge";
+  if (env.GROK_PLUGIN_ROOT || env.PLUGIN_ROOT) return "bridge";
+  return OTHER_PLUGIN_FOLDERS.some((run) => holdsRun(parts, run)) ? "bridge" : "claude-code";
 }
 
 /** The name the consent screen and Settings > Agents > Connected apps show for this machine. */
@@ -269,6 +302,25 @@ export function openerFor(platform, url, env = process.env, { isProgram, fallbac
 }
 
 /**
+ * THE TEST SEAM THAT KEEPS A TEST'S SIGN-IN OUT OF THE OWNER'S BROWSER (M90,
+ * 2026-12-16). The opener is `/usr/bin/open` on macOS whatever PATH says
+ * (M64 SEC-01), so a test that ran the sign-in with no `openBrowser` of its
+ * own opened its stub's authorize address in the owner's real browser: about
+ * 28 tabs of `http://127.0.0.1:<port>/api/oauth/authorize`. With this
+ * variable set to `1` in the program's environment or in this process's, the
+ * opener starts nothing, and the printed address is the way in, as on a
+ * computer with no opener. The program never sets it: the test runner sets it
+ * for every test (`vitest.config.ts`), and `tests/helpers/plugin-child-env.ts`
+ * gives it to every plugin child.
+ */
+export const NO_BROWSER_ENV = "PASSERJACK_TEST_NO_BROWSER";
+
+/** Whether the test seam is on (`NO_BROWSER_ENV`). */
+function testBrowserSeam(env) {
+  return env?.[NO_BROWSER_ENV] === "1" || process.env[NO_BROWSER_ENV] === "1";
+}
+
+/**
  * The browser opener: `openerFor`'s program, started with no shell. On macOS
  * its PATH is `childPath` (`OPENER_CHILD_PATH` when there is none or it is
  * empty; the passerjack tool gives the person's PATH with the project's
@@ -282,6 +334,7 @@ export function openerFor(platform, url, env = process.env, { isProgram, fallbac
  */
 export function browserOpener(platform, env, { fallback = null, childPath = null, extraEnv = null } = {}) {
   return (url) => {
+    if (testBrowserSeam(env)) return; // A test runs this: the owner's browser stays closed (NO_BROWSER_ENV).
     const found = openerFor(platform, url, env, { fallback });
     if (!found) return; // No opener on this machine: the printed address is the way in.
     const [program, args] = found;
@@ -1068,7 +1121,7 @@ export async function run(argv, deps = {}) {
     timeoutMs: deps.timeoutMs ?? SIGN_IN_TIMEOUT_MS,
     refusedRetryMs: deps.refusedRetryMs,
     // The passerjack tool's own seams (CLI design D8, 8.3). The defaults are this command's words.
-    product: deps.product ?? connectProduct(import.meta.url),
+    product: deps.product ?? connectProduct(import.meta.url, env),
     again: deps.again ?? "/passerjack:connect",
     app: deps.app ?? "Claude Code",
     relayTo: deps.relayTo ?? "Claude",

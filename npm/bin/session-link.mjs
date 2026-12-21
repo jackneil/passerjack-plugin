@@ -728,8 +728,25 @@ export async function addAnswersOff(dir, version) {
   }
 }
 
-/** The watcher's start: remove link and hooks' state files older than `STALE_LINK_MS`. Never throws. */
-export function sweepLinks(dir, now = Date.now()) {
+/**
+ * THE FILES THAT `sweepLinks` OWNS in the sessions folder, by name: a link,
+ * the hooks' state or a keeper of one Claude Code process, and a temporary or
+ * lock file. The tool's doctor counts its leftovers with this same test
+ * (`staleLinks`), so it never counts a file that its fix does not remove.
+ * Never one of the other files of the folder: `helper.json` (the helper's
+ * secret), `listen-<holder>.json` (the watcher's cursor, which
+ * `sweepListenState` in `watch.mjs` sweeps by its own age) and
+ * `answers-off.json`. Doctor 1.0.0 counted every old `.json` file there, and
+ * its fix could not remove those three, so doctor answered 1 on each computer.
+ *
+ * @param {string} name
+ */
+export function sweptLinkName(name) {
+  return /^[0-9]+\.(hooks\.|keeper\.)?json$/.test(name) || name.endsWith(".tmp") || name.endsWith(".lock");
+}
+
+/** Call `fn(file)` for each file of `dir` that `sweptLinkName` names, older than `STALE_LINK_MS`. Never throws. */
+function eachStaleLink(dir, now, fn) {
   let names = [];
   try {
     names = fs.readdirSync(dir);
@@ -737,14 +754,34 @@ export function sweepLinks(dir, now = Date.now()) {
     return;
   }
   for (const name of names) {
-    if (!/^[0-9]+\.(hooks\.|keeper\.)?json$/.test(name) && !name.endsWith(".tmp") && !name.endsWith(".lock")) continue;
+    if (!sweptLinkName(name)) continue;
     const file = path.join(dir, name);
     try {
-      if (now - fs.statSync(file).mtimeMs > STALE_LINK_MS) fs.rmSync(file, { force: true });
+      if (now - fs.statSync(file).mtimeMs > STALE_LINK_MS) fn(file);
     } catch {
       // Raced with its owner, or not ours.
     }
   }
+}
+
+/** The files that `sweepLinks` removes now, and nothing else. Never throws. */
+export function staleLinks(dir, now = Date.now()) {
+  const files = [];
+  eachStaleLink(dir, now, (file) => files.push(file));
+  return files;
+}
+
+/**
+ * The watcher's start, and the tool's doctor --fix: remove the files of
+ * `staleLinks`. Answers the paths that it removed. Never throws.
+ */
+export function sweepLinks(dir, now = Date.now()) {
+  const removed = [];
+  eachStaleLink(dir, now, (file) => {
+    fs.rmSync(file, { force: true });
+    removed.push(file);
+  });
+  return removed;
 }
 
 /** The chunk that `readTranscriptLines` reads at a time. */

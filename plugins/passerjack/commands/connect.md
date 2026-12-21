@@ -4,8 +4,15 @@ argument-hint: "[--paste [file] | --status | --sign-out]"
 allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/bin/connect.mjs":*)
 ---
 
-Connect this Claude Code to PasserJack, so that the `passerjack-watch` monitor
-can wake this session. The user's argument: `$ARGUMENTS`
+Connect this computer to PasserJack, so that PasserJack can wake this
+session. In Claude Code this is the command `/passerjack:connect`, and the
+`passerjack-watch` monitor wakes the session. In Grok Build this is the skill
+`connect`, and the PasserJack hooks and the PasserJack rule wake the session.
+The user's argument: `$ARGUMENTS`
+
+If a command below still shows `${CLAUDE_PLUGIN_ROOT}` and not a folder, use
+the folder of this plugin in its place: the folder that holds the `commands`
+folder of this file.
 
 1. Use only an empty argument, `--paste`, `--paste <file>`, `--status` or
    `--sign-out`. For any other argument, tell the user these choices and stop.
@@ -47,9 +54,10 @@ can wake this session. The user's argument: `$ARGUMENTS`
      timeout of 600000 ms.
 5. Tell the user each line that starts with `[passerjack]`, as written.
    - `connected as ...` or `saved the sign-in ...`: the watch starts by itself
-     within a few seconds. No restart is necessary. The monitor then prints
-     `[passerjack] registered as ...`. If that line does not come within about
-     10 seconds, tell the user to run `/reload-plugins`.
+     within a few seconds. No restart is necessary. In Claude Code the monitor
+     then prints `[passerjack] registered as ...`. If that line does not come
+     within about 10 seconds, tell the user to run `/reload-plugins`. In Grok
+     Build the hooks use the sign-in from the next prompt on.
    - `connect failed: ...`, `connect stopped: ...`, `sign-in not saved ...`
      or `sign-out not finished: ...`: the line says what to do.
    - `note: ...`: tell the user the note.

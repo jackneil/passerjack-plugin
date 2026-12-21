@@ -62,6 +62,15 @@ export const LINE_TEMPLATES = [
   "<harness> <part>: refused, claude did not list its marketplaces. needs you: update Claude Code, then run the command again",
   "<harness> <part>: added, with another address than <origin>. needs you: run passerjack remove <harness>, then passerjack install <harness>",
   "<harness>: not on this computer",
+  // The native plugin of Codex, Grok Build and Antigravity (plugin 0.8.6): never both hook sets.
+  "<harness>: the PasserJack plugin in <program> adds the hooks and the MCP entry, so install adds nothing",
+  "<harness> plugin: an older PasserJack plugin, with no hooks of its own. needs you: update it in <program>, then run passerjack remove <harness>",
+  "<harness> hooks: added by passerjack install beside the hooks of the plugin, so each hook runs two times. fix: passerjack remove <harness>",
+  "<harness> mcp: added by passerjack install beside the server of the plugin. fix: passerjack remove <harness>",
+  "codex hooks: not trusted, so Codex does not run them. needs you: open Codex, type /hooks and trust the PasserJack hooks",
+  "codex hooks: the plugin changed after you trusted its hooks, so Codex does not run them. needs you: open Codex, type /hooks and trust the PasserJack hooks again",
+  "codex hooks: trusted once, not checked after the last update of the plugin. needs you: after each update of the plugin, open Codex, type /hooks and trust the PasserJack hooks again",
+  "codex hooks: trust not checked. needs you: after each update of the plugin, open Codex, type /hooks and trust the PasserJack hooks again",
   "<harness>: <a line of the engine>",
   // A change.
   "change: <id>",

@@ -102,11 +102,17 @@ your earlier open question.
 
 To tell the user something that must reach their phone now (for example a
 release that failed while they are away), add `push: true` and no `question`.
-It asks for nothing and opens no wait. Keep it for news that cannot wait:
-one push a session in 5 minutes and 20 pushes an hour for the account. A
-question can still push after it: 10 of the 30 pushes an hour are kept for
-questions. A push over a limit still shows on the Agents page, and the answer
-says `pushed: false`. Do not send the message again for that. An older
+It asks for nothing and opens no wait. Keep it for news that cannot wait.
+A `push: true` message is listed but not pushed when the same session pushed
+in the last 5 minutes. A question is listed the same way, but only behind an
+earlier question or permission prompt that pushed in that time and is still
+open. An earlier one that your own next message closed still counts, and one
+that the user or the terminal answered or decided does not. A `push: true`
+message never holds back a question. A `push: true` message is not pushed once the account has 20 pushes
+of any kind in an hour. A question can still push after that: the last 10 of
+the 30 pushes an hour are kept for questions.
+A push over a limit still shows on the Agents page, and the answer says
+`pushed: false`. Do not send the message again for that. An older
 PasserJack server does not know `push`, `itemId` or `partName`: when you sent
 `itemId` and the answer's `entry` has no `item`, send news that cannot wait
 again as `question: true`.

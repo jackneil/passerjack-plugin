@@ -351,20 +351,35 @@ function renameWithRetry(from, to) {
 /**
  * Remove temporary files that a write left behind when its process died
  * between the create and the rename: each one may hold a live pair. Call it
- * only while holding the lock, so no write is in progress.
+ * only while holding the lock, so no write is in progress. Answers the paths
+ * that it removed.
  */
 export function removeLeftoverTemps(file) {
+  const removed = [];
+  for (const temp of leftoverTemps(file)) {
+    fs.rmSync(temp, { force: true });
+    removed.push(temp);
+  }
+  return removed;
+}
+
+/**
+ * The temporary files of `file` that `removeLeftoverTemps` removes
+ * (`.<name>.<anything>.tmp` beside it), and nothing else. The tool's doctor
+ * counts its leftovers with this same list. Never throws.
+ *
+ * @param {string} file
+ */
+export function leftoverTemps(file) {
   const dir = path.dirname(file);
   const prefix = `.${path.basename(file)}.`;
   let names;
   try {
     names = fs.readdirSync(dir);
   } catch {
-    return;
+    return [];
   }
-  for (const name of names) {
-    if (name.startsWith(prefix) && name.endsWith(".tmp")) fs.rmSync(path.join(dir, name), { force: true });
-  }
+  return names.filter((name) => name.startsWith(prefix) && name.endsWith(".tmp")).map((name) => path.join(dir, name));
 }
 
 /** Delete the file. True when there was one. */

@@ -229,7 +229,8 @@ const refused = (lines) => ({ code: 3, lines });
  *     whileRunning?: boolean, runProgram?: (program: string, args: string[]) => Promise<{ status: number }>,
  *     settleMs?: number, lockWaitMs?: number, beforeCompare?: (real: string) => void,
  *     onRenameTry?: (n: number, facts: { aside: boolean }) => void, rename?: (from: string, to: string) => void,
- *     noAside?: boolean, afterLink?: (real: string) => void, afterRename?: (aside: string | null) => void } }} options
+ *     noAside?: boolean, afterLink?: (real: string) => void, afterRename?: (aside: string | null) => void,
+ *     programHas?: (part: Record<string, any>) => Promise<boolean | null> } }} options
  */
 export async function applyChange({ base, harness, command, version, parts, undoes = null, deps = {} }) {
   const platform = deps.platform ?? process.platform;
@@ -273,6 +274,7 @@ export async function applyChange({ base, harness, command, version, parts, undo
         args: part.args,
         undoArgs: part.undoArgs ?? null,
         has: part.has ?? null,
+        ...(part.hasRead ? { hasRead: part.hasRead } : {}),
         nothingToUndoWhen: part.nothingToUndoWhen ?? null,
         ...(Number.isInteger(part.undoesPart) ? { undoesPart: part.undoesPart } : {}),
         state: "writing",
@@ -284,6 +286,19 @@ export async function applyChange({ base, harness, command, version, parts, undo
         status = (await deps.runProgram(part.program, part.args)).status;
       } catch {
         status = -1;
+      }
+      // A PROGRAM THAT DID ITS WORK AND THEN DID NOT END WELL: `codex mcp add` writes its entry, then starts the
+      // MCP sign-in in a browser and waits for it, and a person who does not sign in gets it stopped at
+      // `PROGRAM_TIMEOUT_MS`. The program's own read then says whether the change is there (an add: the entry is
+      // there; a remove: it is gone); a read that does not answer leaves the part failed.
+      if (status !== 0 && part.nothingToUndoWhen && deps.programHas) {
+        let there = null;
+        try {
+          there = await deps.programHas(part);
+        } catch {
+          there = null;
+        }
+        if (there === (part.nothingToUndoWhen === "absent")) status = 0;
       }
       entry.state = status === 0 ? "applied" : "failed";
       outcomes[index] = entry.state;
@@ -687,9 +702,11 @@ function writeInOrder({ real, before, bytes, mode, platform, deps, entry }) {
  * CLI, Grok) always runs its inverse command.
  */
 async function nothingToUndo(record, part, deps) {
-  if (!part.has || !deps.programHas) return false;
+  if ((!part.has && !part.hasRead) || !deps.programHas) return false;
   const when = part.nothingToUndoWhen ?? (record.command === "remove" ? "present" : "absent");
   const there = await deps.programHas(part);
+  // A read that did not answer (null) never says "nothing to undo": the inverse command runs, as for a part with no `has`.
+  if (there === null || there === undefined) return false;
   return when === "present" ? there : !there;
 }
 
@@ -835,7 +852,8 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
       undoArgs: part.args,
       // The undo of THIS record runs `args` again: it has nothing to do in the state that this part's own undo had.
       has: part.has ?? null,
-      nothingToUndoWhen: part.has ? ((part.nothingToUndoWhen ?? (record.command === "remove" ? "present" : "absent")) === "present" ? "absent" : "present") : null,
+      ...(part.hasRead ? { hasRead: part.hasRead } : {}),
+      nothingToUndoWhen: part.has || part.hasRead ? ((part.nothingToUndoWhen ?? (record.command === "remove" ? "present" : "absent")) === "present" ? "absent" : "present") : null,
       undoesPart: record.parts.indexOf(part),
       from: part,
     })),

@@ -47,6 +47,7 @@ import { keyIn } from "../bin/connect.mjs";
 import { findOnPath, programPath as systemProgramPath, safeCwd } from "../bin/programs.mjs";
 import { originAllowed } from "../bin/watch-core.mjs";
 import { listChanges, passerjackFolder, removeChanges, undoChange } from "../setup/changes.mjs";
+import { entryThere, readCodexTrust } from "../setup/native.mjs";
 import { isProgramFile, isRunning as processRuns } from "../setup/running.mjs";
 import { cleanField } from "./words.mjs";
 
@@ -54,7 +55,7 @@ const require = createRequire(import.meta.url);
 const { outsideProject, homeInProject } = require("../setup/targets.cjs");
 
 /** The tool's own version (`npm/package.json` is written from it by `scripts/build-cli.mjs`). */
-export const TOOL_VERSION = "1.0.0";
+export const TOOL_VERSION = "1.0.2";
 
 /** The user agent of every request: the version, never a host name. */
 export const USER_AGENT = `passerjack-cli/${TOOL_VERSION}`;
@@ -297,6 +298,8 @@ export function contextOf(deps = {}) {
     readProgram: deps.readProgram ?? defaultReadProgram(env, platform, home),
     fromPackage: deps.fromPackage ?? fromNpmPackage(),
     isRunning: deps.isRunning ?? ((names) => processRuns(names, { platform, env })),
+    /** The trust of the Codex plugin's hooks, by Codex itself in a folder of its own (`readCodexTrust`), or null. */
+    codexTrust: deps.codexTrust ?? ((program, plugin) => readCodexTrust({ program, home, plugin, env })),
     deps,
     out,
     json,
@@ -308,7 +311,8 @@ export function contextOf(deps = {}) {
         isRunning: this.isRunning,
         settleMs: deps.settleMs,
         lockWaitMs: deps.lockWaitMs,
-        programHas: async (part) => (part.has ? (await this.runProgram(part.program, part.has)).status === 0 : true),
+        // true, false, or null when the part has no read or the read did not answer (`entryThere`).
+        programHas: (part) => entryThere(part, { runProgram: this.runProgram, readProgram: this.readProgram }),
         refuseUndo: (record) => this.commands?.refuseUndo?.(this, record) ?? null,
         ...extra,
       };

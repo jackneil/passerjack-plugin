@@ -189,7 +189,7 @@ import {
   sessionIdFrom,
 } from "./watch-core.mjs";
 
-const VERSION = "0.8.4";
+const VERSION = "0.8.6";
 
 /**
  * Where this watcher tells the plugin's hooks which session it holds

@@ -19,11 +19,12 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { credentialsPath, readAccount, readCredentials, removeLeftoverTemps, withLock, LOCK_STALE_MS } from "../bin/credentials.mjs";
-import { STALE_LINK_MS, sweepLinks } from "../bin/session-link.mjs";
-import { STATE_MAX_AGE_MS, pruneStates } from "../bridge/bridge-core.mjs";
+import { credentialsPath, leftoverTemps, readAccount, readCredentials, removeLeftoverTemps, withLock, LOCK_STALE_MS } from "../bin/credentials.mjs";
+import { staleLinks, sweepLinks } from "../bin/session-link.mjs";
+import { pruneStates, staleStates } from "../bridge/bridge-core.mjs";
 import { applyChange, changeLeftovers, changesSummary, importBackups, importedCopies, leftoverLine, leftoverLockHeld, listChanges, removeChangeLeftovers, removeChanges } from "../setup/changes.mjs";
 import { HARNESS_ORDER, mcpFileOf } from "../setup/catalog.mjs";
+import { codexTrustFromFile, entryThere, nativePlugin, trustVerdict } from "../setup/native.mjs";
 import { dryRunLines, mcpEntryAddress, mcpEntryPresent, mcpEntryState, planHarness } from "../setup/plan.mjs";
 import { signInCheck, getJson } from "./account.mjs";
 import { TOOL_ROOT, TOOL_VERSION, USER_AGENT, confirm } from "./passerjack.mjs";
@@ -221,11 +222,14 @@ const otherMarketLine = (harness, part, source) =>
     ? `${harness} ${part}: refused, claude did not list its marketplaces. needs you: update Claude Code, then run the command again`
     : `${harness} ${part}: another marketplace is named passerjack (${source}). needs you: remove it with claude plugin marketplace remove passerjack, then run passerjack install ${harness}`;
 
-/** Run one plan through the records. Prints the outcome of each part in closed words. Answers the exit code. */
-async function applyPlan(ctx, plan, flags) {
-  const parts = [];
-  // Claude Code's plugin and its marketplace: never add (and so never later
-  // remove) what the person has already, the live 0.7.0 plugin included.
+/**
+ * The program parts of `plan` that the run passes over, each with its line. Claude Code's plugin and its marketplace:
+ * never add (and so never later remove) what the person has already, the live 0.7.0 plugin included. An MCP entry that
+ * `has` reads as there (install) or as not there (remove). The dry run and the run read them with this one function, so
+ * the dry run never says `program change:` (and asks) for a part that the run passes over (1.0.1).
+ */
+async function passedOver(ctx, plan) {
+  const over = new Map();
   let pluginThere = false;
   let marketThere = false;
   const claudePart = plan.parts.find((p) => p.kind === "program" && / (plugin|marketplace)$/.test(p.label));
@@ -235,22 +239,37 @@ async function applyPlan(ctx, plan, flags) {
     marketThere = ((await listed(ctx, claudePart.program, ["plugin", "marketplace", "list", "--json"], "name")) ?? []).includes("passerjack");
   }
   for (const part of plan.parts) {
-    if (part.kind === "program" && plan.command === "install" && ((part.label.endsWith(" plugin") && pluginThere) || (part.label.endsWith(" marketplace") && (marketThere || pluginThere)))) {
-      ctx.say(`${part.label}: already added`);
+    if (part.kind !== "program") continue;
+    if (plan.command === "install" && ((part.label.endsWith(" plugin") && pluginThere) || (part.label.endsWith(" marketplace") && (marketThere || pluginThere)))) {
+      over.set(part, `${part.label}: already added`);
+    } else if (part.args === null) {
+      continue;
+    } else if (part.has || part.hasRead) {
+      // One read for the dry run, the run, doctor and the undo (`entryThere`); a read that did not answer passes over nothing.
+      const there = await entryThere(part, ctx);
+      if (plan.command === "install" && there === true) over.set(part, `${part.label}: already added`);
+      else if (plan.command === "remove" && there === false) over.set(part, `${part.label}: not added`);
+    }
+  }
+  return over;
+}
+
+/** Run one plan through the records. Prints the outcome of each part in closed words. Answers the exit code. */
+async function applyPlan(ctx, plan, flags) {
+  const parts = [];
+  // Read again here, not taken from the preview: the person can change a program's list while the question waits.
+  const over = await passedOver(ctx, plan);
+  for (const part of plan.parts) {
+    if (over.has(part)) {
+      ctx.say(over.get(part));
       continue;
     }
     if (part.kind === "program" && part.args === null) continue;
-    if (part.kind === "program" && plan.command === "install" && part.has && (await ctx.runProgram(part.program, part.has)).status === 0) {
-      ctx.say(`${part.label}: already added`);
-      continue;
-    }
-    if (part.kind === "program" && plan.command === "remove" && part.has && (await ctx.runProgram(part.program, part.has)).status !== 0) {
-      ctx.say(`${part.label}: not added`);
-      continue;
-    }
     parts.push(part);
   }
   if (!parts.length) return 0;
+  // A program that waits for a sign-in in a browser (`codex mcp add`): the person reads why the run waits, first.
+  if (plan.facts?.mcpSignIn && parts.some((p) => p.kind === "program" && p.label === `${plan.harness} mcp` && plan.command !== "remove")) ctx.say(`needs you: ${plan.facts.mcpSignIn}`);
   const out = await applyChange({
     base: ctx.base,
     harness: plan.harness,
@@ -287,6 +306,26 @@ async function applyPlan(ctx, plan, flags) {
  * refusal of another record is 1, "a problem is still there".
  */
 export const settledCode = (ctx, code) => (code === 3 && ctx.appliedInRun ? 1 : code);
+
+/**
+ * THE NATIVE PLUGIN of a plan's harness (`nativePlugin` in `native.mjs`): Codex, Grok Build and Antigravity have
+ * one from plugin 0.8.6. With the plugin on and its own hooks there (`covers`), the MCP part reads the program's
+ * own settings table (`mcpTable`): the program's `mcp get` also answers for the plugin's server. Sets
+ * `plan.native` and answers it.
+ */
+async function withNative(ctx, plan) {
+  plan.native = plan.facts.nativePlugin ? await nativePlugin(plan.harness, { home: ctx.home, program: plan.program, readProgram: ctx.readProgram }) : { state: "none" };
+  if (plan.native.state === "covers" && plan.facts.mcpTable) {
+    for (const part of plan.parts) if (part.kind === "program" && part.label === `${plan.harness} mcp`) part.hasRead = plan.facts.mcpTable;
+  }
+  return plan.native;
+}
+
+/** The line of a harness whose own PasserJack plugin adds the hooks and the MCP entry: install adds nothing to it. */
+const coveredLine = (harness, label) => `${harness}: the PasserJack plugin in ${label} adds the hooks and the MCP entry, so install adds nothing`;
+
+/** The line of a PasserJack plugin that has no hooks of its own (an older Codex plugin, a converted Antigravity copy). */
+const oldPluginLine = (harness, label) => `${harness} plugin: an older PasserJack plugin, with no hooks of its own. needs you: update it in ${label}, then run passerjack remove ${harness}`;
 
 /** The words of a refusal that the engine stops with, for one harness. */
 function planOrStop(ctx, harness, command, pc, flags) {
@@ -329,6 +368,8 @@ function changeCommand(command) {
     // 1: a hooks file that the engine refuses is a problem that only the person can fix, as doctor says.
     const skipped = [];
     let skipProblem = false;
+    /** The harnesses whose own plugin adds the hooks and the MCP entry (`coveredLine`). */
+    const covered = [];
     for (const harness of which.list) {
       const got = planOrStop(ctx, harness, command === "remove" ? "remove" : "install", pc, flags);
       if (got.stop) {
@@ -338,6 +379,15 @@ function changeCommand(command) {
       }
       const plan = got.plan;
       plan.command = command;
+      // NEVER BOTH HOOK SETS: a harness whose own PasserJack plugin is on and has its hooks gets nothing from install.
+      const native = await withNative(ctx, plan);
+      if (command === "install" && native.state === "covers") {
+        covered.push(coveredLine(harness, plan.facts.label));
+        continue;
+      }
+      // Grok runs the Claude Code plugin's hooks with no word of their own (they stay silent there), so only Codex and
+      // Antigravity say that their older plugin should be updated.
+      if (command === "install" && native.state === "old" && harness !== "grok") plan.notes.push(oldPluginLine(harness, plan.facts.label));
       if (command === "update") {
         // UPDATE ONLY WHAT PASSERJACK HAS ADDED (design 11.1, M64 SEC-06): the hooks part while the hooks are there,
         // and the Claude Code plugin while `claude plugin list` holds it. Never an MCP entry (the person may have
@@ -365,6 +415,7 @@ function changeCommand(command) {
     // there AND whenever its folder is there (M64 CONFIRM-02): hooks in a file that the engine refuses still run it.
     const withHooks = (p) => (command === "update" ? p.parts.some((part) => part.kind === "file" && part.label.endsWith(" hooks")) : Boolean(p.target));
     const bridge = command !== "remove" && (plans.some(withHooks) || (command === "update" && bridgeFolderThere(ctx))) ? bridgeParts(ctx, pc) : [];
+    for (const line of covered) ctx.say(line);
     for (const line of skipped) ctx.say(line);
     // Only with no refusal: a harness that the engine stopped (`COPILOT_HOME` refused) is exit 3 below, never "nothing".
     if (command === "update" && !plans.length && !bridge.length && !refusals) {
@@ -419,7 +470,7 @@ function changeCommand(command) {
         }
       }
       try {
-        preview.push(...dryRunLines(plan, optionsFor(plan)));
+        preview.push(...dryRunLines(plan, { ...optionsFor(plan), passedOver: await passedOver(ctx, plan) }));
       } catch (err) {
         if (!(err instanceof SetupStop)) throw err;
         preview.push(`${plan.harness}: ${err.line}`);
@@ -534,6 +585,28 @@ async function claudePlugin(ctx, program) {
   return { version: typeof entry.version === "string" ? entry.version : null, connect };
 }
 
+/** The step that makes Codex run the plugin's hooks again. */
+const CODEX_TRUST_STEP = "open Codex, type /hooks and trust the PasserJack hooks";
+
+/**
+ * THE TRUST OF THE CODEX PLUGIN'S HOOKS (openai/codex #69308i): Codex keys the trust of a plugin hook to a hash of
+ * the whole plugin bundle, so after EACH update of the plugin it runs none of its hooks until the person trusts them
+ * again in /hooks, and it says nothing about it. Two reads, the better one first:
+ *   1. Codex's own answer (`ctx.codexTrust`, `readCodexTrust` in `native.mjs`): `codex app-server` in a new
+ *      temporary folder with copies of the plugin's tables and the cached plugin, never on `~/.codex`. It sees a
+ *      trust that an update made out of date. Not with `--offline` (Codex can ask its own servers when it starts).
+ *   2. The file (`codexTrustFromFile`): it sees a hook that was never trusted, and cannot see an old trust.
+ */
+async function codexTrustCheck(ctx, plan, native, flags, add) {
+  const words = !flags.offline && plan.program ? await ctx.codexTrust(plan.program, native) : null;
+  const verdict = trustVerdict(words) ?? codexTrustFromFile(ctx.home, native);
+  if (verdict === "trusted") add("codex hooks: ok");
+  else if (verdict === "untrusted") add(`codex hooks: not trusted, so Codex does not run them. needs you: ${CODEX_TRUST_STEP}`);
+  else if (verdict === "modified") add(`codex hooks: the plugin changed after you trusted its hooks, so Codex does not run them. needs you: ${CODEX_TRUST_STEP} again`);
+  else if (verdict === "recorded") add(`codex hooks: trusted once, not checked after the last update of the plugin. needs you: after each update of the plugin, ${CODEX_TRUST_STEP} again`, null, false);
+  else add(`codex hooks: trust not checked. needs you: after each update of the plugin, ${CODEX_TRUST_STEP} again`, null, false);
+}
+
 /**
  * THE CHECKS OF SECTION 7, in order. Each answers `{ line, fix? }`; a
  * problem with a fix carries the function that does it (as change records
@@ -589,12 +662,10 @@ async function checks(ctx, flags) {
           await withLock(
             file,
             async () => {
-              // Not the lock file: `withLock` took a stale one over, and a live one's holder removed it. Not the files
-              // beside a target either: each is printed below, after its removal, by what happened (M64 CONFIRM-05).
-              const beside = new Set(leftovers.beside.map((l) => l.path));
-              for (const p of leftovers.paths.filter((p) => !leftovers.locks.includes(p) && !beside.has(p))) ctx.say(`removes: ${p}`);
+              // `removes:` only for a file that a sweep answers it removed (M64 CONFIRM-05). Never the lock file:
+              // `withLock` took a stale one over, and a live one's holder removed it.
               ctx.appliedInRun = true;
-              removeLeftoverTemps(file);
+              for (const p of removeLeftoverTemps(file)) ctx.say(`removes: ${p}`);
             },
             ctx.deps.lockWaitMs === undefined ? {} : { waitMs: ctx.deps.lockWaitMs },
           );
@@ -603,8 +674,9 @@ async function checks(ctx, flags) {
           ctx.say("leftovers: not removed, a renewal of the sign-in holds its lock. needs you: run passerjack doctor --fix again");
           return 1;
         }
-        sweepLinks(path.join(ctx.base, "sessions"));
-        pruneStates(path.join(ctx.base, "agent-bridge-state"));
+        const now = ctx.now().getTime();
+        for (const p of sweepLinks(path.join(ctx.base, "sessions"), now)) ctx.say(`removes: ${p}`);
+        for (const p of pruneStates(path.join(ctx.base, "agent-bridge-state"), now)) ctx.say(`removes: ${p}`);
         // Each under the tool's lock of its target: a run that writes that file now keeps its own files.
         const out = await removeChangeLeftovers(ctx.base, leftovers.beside, { platform: ctx.platform, lockWaitMs: ctx.deps.lockWaitMs });
         for (const p of out.removed) ctx.say(`removes: ${p}`);
@@ -654,10 +726,31 @@ async function checks(ctx, flags) {
     const hooksStopped = Boolean(status) && typeof status === "object";
     const mcpNotAdded = (why) =>
       hooksStopped ? { line: `${harness} mcp: not added${why}. needs you: fix the hooks file first, then run passerjack install ${harness}` } : fixInstall(`${harness} mcp: not added${why}. fix: passerjack install ${harness}`);
+    // THE NATIVE PLUGIN (Codex, Grok Build, Antigravity): with the plugin's own hooks there, a missing hooks file or MCP
+    // entry of the tool's is no problem and gets no install fix (`--fix` would add the second hook set); the tool's
+    // own hooks or MCP entry BESIDE the plugin are the problem, and `passerjack remove <harness>` takes out only those.
+    const native = await withNative(ctx, plan);
+    const covered = native.state === "covers";
+    if (covered) {
+      add(`${harness} plugin: ok`);
+      const both = fixWith("remove");
+      if (status === "yes" || status === "partly") {
+        bridgeUsed = true;
+        add(`${harness} hooks: added by passerjack install beside the hooks of the plugin, so each hook runs two times. fix: passerjack remove ${harness}`, both.fix, true, both.preview, both.key);
+      }
+      const mcpPart = plan.parts.find((p) => p.kind === "program" && p.label === `${harness} mcp`);
+      if (mcpPart?.hasRead && (await entryThere(mcpPart, ctx)) === true) {
+        add(`${harness} mcp: added by passerjack install beside the server of the plugin. fix: passerjack remove ${harness}`, both.fix, true, both.preview, both.key);
+      }
+      if (harness === "codex") await codexTrustCheck(ctx, plan, native, flags, add);
+    } else if (native.state === "old" && harness !== "grok") add(oldPluginLine(harness, plan.facts.label), null, false);
     // The MCP entry.
     const mcp = plan.facts.mcp;
-    if (mcp.kind === "program" && plan.program) {
-      const has = mcp.has ? (await ctx.runProgram(plan.program, mcp.has)).status === 0 : null;
+    if (covered) {
+      // The plugin's own server: checked above.
+    } else if (mcp.kind === "program" && plan.program) {
+      const mcpPart = plan.parts.find((p) => p.kind === "program" && p.label === `${harness} mcp`);
+      const has = mcpPart ? await entryThere(mcpPart, ctx) : null;
       if (has === false) {
         const f = mcpNotAdded("");
         add(f.line, f.fix, true, f.preview, f.key);
@@ -726,7 +819,9 @@ async function checks(ctx, flags) {
       } else add(`${harness} plugin: ok`);
     }
     // The hooks (their state is read above), their Node program, and the trust gate.
-    if (status && typeof status === "object") add(`${harness} hooks: ${status.refusal.replace(/^[a-z]+: /, "")}. needs you: add the hooks by hand`);
+    if (covered) {
+      // The plugin's own hooks: checked above.
+    } else if (status && typeof status === "object") add(`${harness} hooks: ${status.refusal.replace(/^[a-z]+: /, "")}. needs you: add the hooks by hand`);
     else if (status === "yes" || status === "partly") {
       bridgeUsed = true;
       const nodes = hookNodes(plan);
@@ -849,50 +944,33 @@ async function toolVersionLine(ctx) {
   return atLeast(TOOL_VERSION, newest.latest) ? `tool: ${TOOL_VERSION}, up to date` : `tool: ${TOOL_VERSION}, the newest is ${newest.latest}. To update: passerjack update --self`;
 }
 
+/**
+ * THE LEFTOVERS, each kind by the same test as the sweep that the fix runs, so doctor never counts a file that its fix
+ * does not remove (1.0.1): the sign-in's temporary files (`leftoverTemps`, which `removeLeftoverTemps` removes), the
+ * session files (`staleLinks`, `sweepLinks`), the bridge's states (`staleStates`, `pruneStates`) and the files that a
+ * change left beside its target (`changeLeftovers`, `removeChangeLeftovers`). 1.0.0 counted every `.json` file older
+ * than two days in the sessions folder, so the helper's secret `helper.json`, a listen cursor and `answers-off.json`
+ * were leftovers that no fix removed, and doctor answered 1 on every computer that ran the plugin.
+ */
 function countLeftovers(ctx) {
   const now = ctx.now().getTime();
-  const paths = [];
-  const locks = [];
   const file = credentialsPath({ home: ctx.home, platform: ctx.platform });
-  const dir = path.dirname(file);
-  const list = (d) => {
-    try {
-      return fs.readdirSync(d);
-    } catch {
-      return [];
-    }
-  };
-  for (const name of list(dir)) {
-    const full = path.join(dir, name);
-    if (name.startsWith(`.${path.basename(file)}.`) && name.endsWith(".tmp")) paths.push(full);
-    if (name === `${path.basename(file)}.lock`) {
-      try {
-        if (now - fs.statSync(full).mtimeMs > LOCK_STALE_MS) {
-          paths.push(full);
-          locks.push(full);
-        }
-      } catch {
-        // Gone.
-      }
-    }
+  const temps = leftoverTemps(file);
+  // A stale lock of the sign-in: the fix's `withLock` takes it over atomically, and the tool never removes it itself.
+  const locks = [];
+  const lock = `${file}.lock`;
+  try {
+    if (now - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) locks.push(lock);
+  } catch {
+    // None.
   }
-  const old = (d, maxAge) => {
-    for (const name of list(d)) {
-      const full = path.join(d, name);
-      try {
-        if (name.endsWith(".json") && now - fs.statSync(full).mtimeMs > maxAge) paths.push(full);
-      } catch {
-        // Gone.
-      }
-    }
-  };
-  old(path.join(ctx.base, "sessions"), STALE_LINK_MS);
-  old(path.join(ctx.base, "agent-bridge-state"), STATE_MAX_AGE_MS);
+  const links = staleLinks(path.join(ctx.base, "sessions"), now);
+  const states = staleStates(path.join(ctx.base, "agent-bridge-state"), now);
   // The temporary files and asides that a change left beside its target, by the paths that its record names
   // (M64 SEC-13: a killed run left both, and doctor said `leftovers: ok`).
   const beside = changeLeftovers(ctx.base);
-  paths.push(...beside.map((l) => l.path));
-  return { total: paths.length, paths, locks, beside };
+  const paths = [...temps, ...locks, ...links, ...states, ...beside.map((l) => l.path)];
+  return { total: paths.length, paths, beside };
 }
 
 async function doctor(ctx, rest, flags) {

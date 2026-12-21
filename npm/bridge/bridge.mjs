@@ -122,6 +122,8 @@ import {
   aliasPath,
   claimRegistration,
   deliveryText,
+  ensureGrokRule,
+  grokPluginYields,
   idleDelayMs,
   newState,
   permissionWaitFor,
@@ -160,6 +162,15 @@ import {
 export const BRIDGE_VERSION = "0.1.0";
 
 const SELF = fileURLToPath(import.meta.url);
+
+/** This file's real path (a plugin folder reached through a link names its target), else its path. */
+function realSelf() {
+  try {
+    return fs.realpathSync(SELF);
+  } catch {
+    return SELF;
+  }
+}
 
 /** The one read a foreground hook may make. Well under every harness's hook timeout. */
 export const HOOK_READ_TIMEOUT_MS = 3000;
@@ -791,6 +802,18 @@ async function runHook(harnessId, eventArg, env) {
     n.event,
     `normalized from=${String(eventArg).replace(/[^A-Za-z0-9_.-]/g, "?")} key=${n.sessionKey ? "yes" : "no"} cwd=${n.cwd ? "yes" : "no"} last=${n.lastMessage ? "yes" : "no"} tool=${n.tool ?? "none"} stopActive=${n.stopActive} input=${n.inputTooLong ? "too-long" : n.input ? "yes" : "no"} ask=${n.requestId ? "yes" : "no"}`,
   );
+  // The Grok plugin's copy stands aside when the npx Grok hooks run too
+  // (`grokPluginYields` in `bridge-core.mjs`): one set of hooks per session.
+  if (harnessId === "grok" && grokPluginYields({ home: os.homedir(), self: SELF, pluginRoot: env.GROK_PLUGIN_ROOT })) {
+    trace(env, harnessId, n.event, "grok-plugin-yields");
+    return silent;
+  }
+  // Grok Build's rule, on the plugin path only, before the sign-in gate: the
+  // watch it names waits for a sign-in by itself, and Grok reads its rules
+  // only when a session starts (`ensureGrokRule` in `bridge-core.mjs`).
+  if (harnessId === "grok" && n.event === "session_start" && env.GROK_PLUGIN_ROOT) {
+    trace(env, harnessId, n.event, `grok-rule ${ensureGrokRule({ home: os.homedir(), bridgePath: realSelf() })}`);
+  }
   const origin = resolveOrigin(env);
   if (!origin.ok) return silent;
   const auth = loadAuth(env, origin.origin);
