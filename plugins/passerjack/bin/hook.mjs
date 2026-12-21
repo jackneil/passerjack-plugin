@@ -117,16 +117,18 @@ import {
   sessionLinked,
   updateHookState,
 } from "./session-link.mjs";
-import { makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
+import { fileInRoot, makerSessionDecision, notClaudeCode } from "./hook-core.mjs";
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.8.6";
+const VERSION = "0.8.7";
 
 /** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
 const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");
 /** The ender (0.8.2, #1045i) is this file, run with `ender`. */
 const HOOK_FILE = fileURLToPath(import.meta.url);
+/** Whether this hook file lies inside the plugin root that a harness names (`notClaudeCode`). */
+const hookInRoot = (root) => fileInRoot(HOOK_FILE, root, fs.realpathSync);
 
 /**
  * Start the presence keeper, detached: no shell (node by its absolute path,
@@ -601,7 +603,7 @@ async function main() {
   // Nor is the interrupt's waiter (0.8.2): `interrupt` starts it, with its job on stdin.
   if (event === "waiter") return waiterMain();
   if (!EVENTS.has(event)) return null;
-  if (notClaudeCode(process.env, null)) return null;
+  if (notClaudeCode(process.env, null, hookInRoot)) return null;
   const dir = linksDir();
   const key = claudeKey(process.env);
   // PostToolUse (and PostToolUseFailure, the same `tool` event) runs for
@@ -632,7 +634,7 @@ async function main() {
   } catch {
     return null;
   }
-  if (notClaudeCode(process.env, input)) return null;
+  if (notClaudeCode(process.env, input, hookInRoot)) return null;
   if (event === "maker") return runMaker(input, dir, key);
   if (event === "end") return await runEnd(input, dir, key);
   const out = await runHook(event, input, hookDeps(dir, key));

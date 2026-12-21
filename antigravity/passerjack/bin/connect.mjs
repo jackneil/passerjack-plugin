@@ -136,7 +136,26 @@ export function connectProduct(fileUrl, env = {}) {
     return "claude-code";
   }
   if (parts.includes("agent-bridge")) return "bridge";
-  if (env.GROK_PLUGIN_ROOT || env.PLUGIN_ROOT) return "bridge";
+  // A harness's plugin root counts only when this file lies inside it (real
+  // paths): a variable exported in a shell, or set by a repository's
+  // settings, names no plugin of this copy (the review of 0.8.6).
+  const self = (() => {
+    try {
+      return fs.realpathSync(fileURLToPath(fileUrl));
+    } catch {
+      return null;
+    }
+  })();
+  const holds = (root) => {
+    if (!self || typeof root !== "string" || !root.trim()) return false;
+    try {
+      const base = fs.realpathSync(root);
+      return self.startsWith(base.endsWith(path.sep) ? base : base + path.sep);
+    } catch {
+      return false;
+    }
+  };
+  if (holds(env.GROK_PLUGIN_ROOT) || holds(env.PLUGIN_ROOT)) return "bridge";
   return OTHER_PLUGIN_FOLDERS.some((run) => holdsRun(parts, run)) ? "bridge" : "claude-code";
 }
 

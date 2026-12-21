@@ -152,28 +152,36 @@ export const codexFolder = (home) => path.join(home, ".codex");
 export function codexPlugin(home) {
   const dir = codexFolder(home);
   const tables = tomlTables(readText(path.join(dir, "config.toml")));
-  let found = null;
+  // EVERY entry, not the first (the review of 0.8.6): a config with two
+  // `passerjack@<market>` entries whose first is off, has no cache or has no
+  // hooks file read as `none` or `old`, so `install` wrote the hooks beside a
+  // live plugin of the second, and Codex ran both sets.
+  const found = [];
   for (const table of tables) {
     const key = quotedKey(table.header, "plugins");
-    if (key && /^passerjack@[^@\s]+$/.test(key)) {
-      found = { id: key, enabled: boolIn(table.lines, "enabled") };
-      break;
-    }
+    if (key && /^passerjack@[^@\s]+$/.test(key)) found.push({ id: key, enabled: boolIn(table.lines, "enabled") });
   }
   // The inline form, `[plugins]` with `"passerjack@market" = { enabled = true }`.
-  if (!found) {
-    for (const table of tables.filter((t) => t.header === "plugins")) {
-      for (const line of table.lines) {
-        const m = /^\s*(?:"(passerjack@[^"@\s]+)"|'(passerjack@[^'@\s]+)')\s*=\s*\{(.*)\}\s*(?:#.*)?$/.exec(line);
-        if (!m) continue;
-        const on = /\benabled\s*=\s*(true|false)\b/.exec(m[3]);
-        found = { id: m[1] ?? m[2], enabled: on ? on[1] === "true" : null };
-        break;
-      }
-      if (found) break;
+  for (const table of tables.filter((t) => t.header === "plugins")) {
+    for (const line of table.lines) {
+      const m = /^\s*(?:"(passerjack@[^"@\s]+)"|'(passerjack@[^'@\s]+)')\s*=\s*\{(.*)\}\s*(?:#.*)?$/.exec(line);
+      if (!m) continue;
+      const on = /\benabled\s*=\s*(true|false)\b/.exec(m[3]);
+      found.push({ id: m[1] ?? m[2], enabled: on ? on[1] === "true" : null });
     }
   }
-  if (!found || found.enabled === false) return { state: "none" };
+  let old = null;
+  for (const entry of found) {
+    const seen = codexEntry(dir, entry);
+    if (seen.state === "covers") return seen;
+    if (seen.state === "old" && !old) old = seen;
+  }
+  return old ?? { state: "none" };
+}
+
+/** One `passerjack@<market>` entry of Codex's config, read from its cache. */
+function codexEntry(dir, found) {
+  if (found.enabled === false) return { state: "none" };
   const market = found.id.slice("passerjack@".length);
   const cache = path.join(dir, "plugins", "cache", market, "passerjack");
   let versions = [];

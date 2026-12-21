@@ -26,7 +26,7 @@
  * environment variable chooses it: a repository's checked-in
  * `.claude/settings.json` can set `env` for every process Claude Code starts,
  * this plugin's monitor and the Bash tool included, so a variable that moved
- * the file would let a hostile repository put a 90-day refresh token inside
+ * the file would let a hostile repository put a long-lived refresh token inside
  * itself (to be committed or synced) or on a network share.
  *
  * The file is 0600 on macOS and Linux, in a folder that is 0700 when this

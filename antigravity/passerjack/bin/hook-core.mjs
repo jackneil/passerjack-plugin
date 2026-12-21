@@ -3352,9 +3352,43 @@ async function postPermission(deps, claimedLink, mark) {
  * hook; Claude Code sets only `CLAUDE_PLUGIN_ROOT`) or a `turn_id` field
  * (Codex sends it; Claude Code does not). A Codex session gets the agent
  * bridge's hooks from `codex/hooks.json` of this plugin, or from the setup.
+ * The two environment signals count only inside their harness's plugin root
+ * (`inRoot`, below); the payload signals always count.
+ *
+ * @param {Record<string, string | undefined>} env
+ * @param {unknown} input
+ * @param {(root: string | undefined) => boolean} [inRoot]
  */
-export function notClaudeCode(env, input) {
-  if ((env.GROK_SESSION_ID ?? "").trim() !== "") return true;
-  if ((env.PLUGIN_ROOT ?? "").trim() !== "") return true;
+export function notClaudeCode(env, input, inRoot = () => false) {
+  // AN ENVIRONMENT VARIABLE ALONE SILENCES NOTHING (the review of 0.8.6): a
+  // shell that exports `PLUGIN_ROOT`, a repository's `.claude/settings.json`
+  // `env`, or a Grok shell that starts `claude` (it passes `GROK_SESSION_ID`
+  // down) would turn every PasserJack hook off with no sign. The variable
+  // counts only when this hook file lies inside the folder that the harness
+  // names as its plugin root (`inRoot`, real paths, from `hook.mjs`); else
+  // the payload decides.
+  if ((env.GROK_SESSION_ID ?? "").trim() !== "" && inRoot(env.GROK_PLUGIN_ROOT)) return true;
+  if (inRoot(env.PLUGIN_ROOT)) return true;
   return Boolean(input && typeof input === "object" && ("hookEventName" in input || "turn_id" in input));
+}
+
+/**
+ * True when the file `self` lies inside the folder `root` (real paths on both
+ * sides). A root that is not a string, is blank or does not exist is false.
+ * Never throws. Built for `notClaudeCode`'s `inRoot`.
+ *
+ * @param {string} self
+ * @param {unknown} root
+ * @param {(p: string) => string} realpath
+ */
+export function fileInRoot(self, root, realpath) {
+  try {
+    if (typeof root !== "string" || !root.trim()) return false;
+    const base = realpath(root);
+    const own = realpath(self);
+    const sep = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+    return own.startsWith(base.endsWith(sep) ? base : base + sep);
+  } catch {
+    return false;
+  }
 }

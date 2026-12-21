@@ -121,8 +121,8 @@ A new sign-in ends the one it replaces on the server. Every running session
 sees a sign-out or a new sign-in within a few seconds. After a sign-out the
 watch stops with no line. After a new sign-in the watch starts again on it.
 
-If the sign-in stops working (you disconnected it, nobody used it for 7 days,
-or 90 days passed), the
+If the sign-in stops working (you disconnected it, nobody used it for 30 days,
+or two years passed since you connected), the
 session gets one line, `[passerjack] watch stopped: sign-in expired, run
 /passerjack:connect`. Run that command and the watch starts again by itself.
 

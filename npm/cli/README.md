@@ -2,9 +2,9 @@
 
 Quick start (Node.js 18 or later):
 
-1. `npx passerjack@1.0.2 install --all --dry-run` shows what the tool would change for each program on this computer, and changes nothing.
-2. `npx passerjack@1.0.2 install --all` makes those changes, after you agree.
-3. `npx passerjack@1.0.2 sign-in` signs this computer in to PasserJack in a browser.
+1. `npx passerjack@1.0.3 install --all --dry-run` shows what the tool would change for each program on this computer, and changes nothing.
+2. `npx passerjack@1.0.3 install --all` makes those changes, after you agree.
+3. `npx passerjack@1.0.3 sign-in` signs this computer in to PasserJack in a browser.
 
 Then do the steps that only you can do, in each program:
 
@@ -13,7 +13,7 @@ Then do the steps that only you can do, in each program:
 - Grok Build: run `grok login`, then sign in to passerjack from `/mcps`.
 - Antigravity: in `agy`, open `/mcp` (or `/plugin`), expand passerjack and choose Sign in.
 
-Then run `npx passerjack@1.0.2 doctor`.
+Then run `npx passerjack@1.0.3 doctor`.
 
 CAUTION: `--fix`, `install`, `update`, `remove`, `undo` and `uninstall` change the settings files of other programs. Do a dry run first (`--dry-run`). Read what it says before you agree.
 
