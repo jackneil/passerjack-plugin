@@ -49,13 +49,13 @@ import { originAllowed } from "../bin/watch-core.mjs";
 import { listChanges, passerjackFolder, removeChanges, undoChange } from "../setup/changes.mjs";
 import { entryThere, readCodexTrust } from "../setup/native.mjs";
 import { isProgramFile, isRunning as processRuns } from "../setup/running.mjs";
-import { cleanField } from "./words.mjs";
+import { cleanField, runnable } from "./words.mjs";
 
 const require = createRequire(import.meta.url);
 const { outsideProject, homeInProject } = require("../setup/targets.cjs");
 
 /** The tool's own version (`npm/package.json` is written from it by `scripts/build-cli.mjs`). */
-export const TOOL_VERSION = "1.0.3";
+export const TOOL_VERSION = "1.0.4";
 
 /** The user agent of every request: the version, never a host name. */
 export const USER_AGENT = `passerjack-cli/${TOOL_VERSION}`;
@@ -196,6 +196,20 @@ export function fromNpmPackage(root = TOOL_ROOT) {
 }
 
 /**
+ * Did `npx` start this copy? npm keeps such a package in a folder named
+ * `_npx` of its cache, on each system. The folder is the proof that does not
+ * depend on the environment. The variables cover a copy that `npx` takes from
+ * a project's `node_modules`. Each child of an `npx` run inherits them (Claude
+ * Code that `npx` started, and an installed `passerjack` in it), so the script
+ * that `npx` runs must be `passerjack` too.
+ *
+ * @param {{ file?: string, env?: Record<string, string | undefined> }} [from]
+ */
+export function startedByNpx({ file = TOOL_ROOT, env = process.env } = {}) {
+  return file.split(/[\\/]/).includes("_npx") || (env.npm_command === "exec" && env.npm_lifecycle_event === "npx" && /(?:^|[\s"'\\/])passerjack(?:$|[\s"'@])/.test(env.npm_lifecycle_script ?? ""));
+}
+
+/**
  * A PROGRAM OF THE PERSON'S, FROM PATH (`claude`, `codex`, `gemini`, `grok`,
  * `npm`), never from a folder of the project (`outsideProject`). The tool
  * changes the person's own settings with it, and a change record keeps its
@@ -297,6 +311,8 @@ export function contextOf(deps = {}) {
     runProgram: deps.runProgram ?? defaultRunProgram(env, platform, home),
     readProgram: deps.readProgram ?? defaultReadProgram(env, platform, home),
     fromPackage: deps.fromPackage ?? fromNpmPackage(),
+    /** What starts this tool here, for each line that names a command (`runnable`). */
+    program: (deps.npx ?? startedByNpx({ env })) ? `npx passerjack@${TOOL_VERSION}` : "passerjack",
     isRunning: deps.isRunning ?? ((names) => processRuns(names, { platform, env })),
     /** The trust of the Codex plugin's hooks, by Codex itself in a folder of its own (`readCodexTrust`), or null. */
     codexTrust: deps.codexTrust ?? ((program, plugin) => readCodexTrust({ program, home, plugin, env })),
@@ -466,7 +482,8 @@ export async function run(argv, deps = {}) {
   const parsed = parseArgs(argv);
   const wantsJson = !parsed.usage && !parsed.keyInArgument && parsed.flags.json === true;
   ctx.jsonMode = wantsJson;
-  ctx.say = (line) => {
+  ctx.say = (text) => {
+    const line = runnable(text, ctx.program);
     ctx.out.push(line);
     if (!wantsJson) ctx.print(line);
   };

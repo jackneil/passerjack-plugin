@@ -913,7 +913,7 @@ async function checks(ctx, flags) {
   }
   // WSL: the Windows programs read the Windows home folder.
   if (ctx.platform === "linux" && /microsoft/i.test(ctx.deps.osRelease ?? os.release())) {
-    add("wsl: this is WSL. needs you: the Windows programs use the Windows home folder. Run passerjack in PowerShell for them", null, false);
+    add("wsl: this is WSL. needs you: the Windows programs use the Windows home folder. Run passerjack doctor in PowerShell for them", null, false);
   }
   // The tool's own version: one GET of the npm registry (D15), not with --offline.
   if (!flags.offline) add(await toolVersionLine(ctx), null, false);
@@ -941,7 +941,11 @@ async function toolVersionLine(ctx) {
   if (!ctx.fromPackage) return PLUGIN_COPY;
   const newest = await newestVersion(ctx);
   if (newest.why) return `tool: not checked, ${newest.why}`;
-  return atLeast(TOOL_VERSION, newest.latest) ? `tool: ${TOOL_VERSION}, up to date` : `tool: ${TOOL_VERSION}, the newest is ${newest.latest}. To update: passerjack update --self`;
+  if (atLeast(TOOL_VERSION, newest.latest)) return `tool: ${TOOL_VERSION}, up to date`;
+  // npx keeps no installed copy to update: the newer version is the next command.
+  return ctx.program === "passerjack"
+    ? `tool: ${TOOL_VERSION}, the newest is ${newest.latest}. To update: passerjack update --self`
+    : `tool: ${TOOL_VERSION}, the newest is ${newest.latest}. To use it: npx passerjack@${newest.latest} <command>`;
 }
 
 /**
@@ -1142,7 +1146,8 @@ async function uninstall(ctx, rest, flags) {
     ctx.say("uninstall: stopped at changes remove");
     return 1;
   }
-  ctx.say(ctx.fromPackage ? "uninstall: done. Last step for you: npm uninstall --global passerjack" : "uninstall: done");
+  // npx installed no global copy, so there is no npm step for its user.
+  ctx.say(ctx.fromPackage && ctx.program === "passerjack" ? "uninstall: done. Last step for you: npm uninstall --global passerjack" : "uninstall: done");
   return 0;
 }
 

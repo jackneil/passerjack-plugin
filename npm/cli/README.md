@@ -2,9 +2,9 @@
 
 Quick start (Node.js 18 or later):
 
-1. `npx passerjack@1.0.3 install --all --dry-run` shows what the tool would change for each program on this computer, and changes nothing.
-2. `npx passerjack@1.0.3 install --all` makes those changes, after you agree.
-3. `npx passerjack@1.0.3 sign-in` signs this computer in to PasserJack in a browser.
+1. `npx passerjack@1.0.4 install --all --dry-run` shows what the tool would change for each program on this computer, and changes nothing.
+2. `npx passerjack@1.0.4 install --all` makes those changes, after you agree.
+3. `npx passerjack@1.0.4 sign-in` signs this computer in to PasserJack in a browser.
 
 Then do the steps that only you can do, in each program:
 
@@ -13,7 +13,7 @@ Then do the steps that only you can do, in each program:
 - Grok Build: run `grok login`, then sign in to passerjack from `/mcps`.
 - Antigravity: in `agy`, open `/mcp` (or `/plugin`), expand passerjack and choose Sign in.
 
-Then run `npx passerjack@1.0.3 doctor`.
+Then run `npx passerjack@1.0.4 doctor`.
 
 CAUTION: `--fix`, `install`, `update`, `remove`, `undo` and `uninstall` change the settings files of other programs. Do a dry run first (`--dry-run`). Read what it says before you agree.
 
@@ -23,6 +23,10 @@ The `passerjack` tool sets up PasserJack on one computer: the Claude Code plugin
 node "<folder>/cli/passerjack.mjs" doctor
 npx passerjack@<version> doctor
 ```
+
+`npx` puts no `passerjack` command on your computer. When `npx` starts the tool, each command in its lines starts with `npx passerjack@<version>`, so you can copy the line and run it. When an installed `passerjack` starts it, the same lines say `passerjack`.
+
+When the sign-in is done, open the Agents page (`https://passerjack.com/agents`). If your agent does not show there, send it a message or start a new session.
 
 The published Claude Code plugin does not carry the tool (`cli/` and `setup/*.mjs` stay out of its public tree).
 
@@ -69,6 +73,7 @@ The tool prints only these lines. A value in angle brackets is filled in:
 - `passerjack <version>, node <version>, <system>`
 - `tool: <version>, plugin files <version>, node <version>`
 - `tool: <version>, the newest is <version>. To update: passerjack update --self`
+- `tool: <version>, the newest is <version>. To use it: npx passerjack@<version> <command>`
 - `tool: <version>, up to date`
 - `tool: not checked, <cause>`
 - `sign-in: ok, <who> on <origin>`
@@ -215,6 +220,7 @@ The tool prints only these lines. A value in angle brackets is filled in:
 - `uninstall: done`
 - `needs you: <what to do>`
 - `next: <command>`
+- `next: open <origin>/agents. If your agent does not show there, send it a message or start a new session`
 - `Apply these changes? [y/N]`
 - `<command>: not applied, no answer yes`
 - `<command>: needs --yes, because no person can answer here`

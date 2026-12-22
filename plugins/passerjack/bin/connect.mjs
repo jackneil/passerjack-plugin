@@ -542,7 +542,7 @@ function escapeHtml(text) {
   return text.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 }
 
-function page(res, status, heading, detail) {
+function page(res, status, heading, detail, link = null) {
   res.writeHead(status, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
@@ -550,7 +550,7 @@ function page(res, status, heading, detail) {
     "x-content-type-options": "nosniff",
   });
   res.end(
-    `<!doctype html><meta charset="utf-8"><title>PasserJack</title><style>${PAGE_STYLE}</style><h1>${escapeHtml(heading)}</h1><p>${escapeHtml(detail)}</p>`,
+    `<!doctype html><meta charset="utf-8"><title>PasserJack</title><style>${PAGE_STYLE}</style><h1>${escapeHtml(heading)}</h1><p>${escapeHtml(detail)}</p>${link ? `<p>${escapeHtml(link.before)} <a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a></p>` : ""}`,
   );
 }
 
@@ -781,7 +781,12 @@ async function signIn(ctx, origin, file) {
         }
         const result = await exchangeAndSave(ctx, meta, file, { origin, code, redirectUri, clientId, verifier });
         if (result.kind === "ok") {
-          page(res, 200, "PasserJack is connected", `You can close this tab and go back to ${ctx.app}.`);
+          // The setup ends where the agent shows (#1200i item 9): this tab ended with "go back".
+          page(res, 200, "PasserJack is connected", `You can close this tab and go back to ${ctx.app}.`, {
+            before: "Your agent shows on the Agents page. If it does not show there, send it a message or start a new session.",
+            href: `${origin}/agents`,
+            text: "Open the Agents page",
+          });
         } else {
           page(res, 502, "PasserJack did not connect", `The sign-in did not finish. Close this tab and run ${ctx.again} again.`);
         }

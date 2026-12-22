@@ -14,6 +14,7 @@ export const LINE_TEMPLATES = [
   "passerjack <version>, node <version>, <system>",
   "tool: <version>, plugin files <version>, node <version>",
   "tool: <version>, the newest is <version>. To update: passerjack update --self",
+  "tool: <version>, the newest is <version>. To use it: npx passerjack@<version> <command>",
   "tool: <version>, up to date",
   "tool: not checked, <cause>",
   // The sign-in.
@@ -169,6 +170,7 @@ export const LINE_TEMPLATES = [
   // What comes next, and the person.
   "needs you: <what to do>",
   "next: <command>",
+  "next: open <origin>/agents. If your agent does not show there, send it a message or start a new session",
   "Apply these changes? [y/N]",
   "<command>: not applied, no answer yes",
   "<command>: needs --yes, because no person can answer here",
@@ -184,9 +186,28 @@ function templateRe(template) {
 
 const COMPILED = LINE_TEMPLATES.map((template) => ({ template, re: templateRe(template) }));
 
-/** The template that `line` matches, or null. */
+/** The tool's own commands, as a line names them. */
+const COMMAND_WORDS = "doctor|status|sign-in|sign-out|install|update|remove|undo|changes|uninstall|version|help";
+/** Where a line starts to say what the person runs. Before it, "added by passerjack install" is a fact. */
+const RUN_FROM = /(?:fix|needs you|next|usage|To update|To look at it): |\b[Rr]un /;
+const BARE_COMMAND = new RegExp(`(?<![\\w/@.-])passerjack (?=(?:${COMMAND_WORDS})\\b)`, "g");
+
+/**
+ * A line as THIS person can run it (#1200i item 12). `npx passerjack@1.0.3
+ * install` puts no `passerjack` on the PATH, so "next: passerjack doctor" was
+ * "command not found" for everybody who followed the web pages. `program` is
+ * what starts the tool here: `passerjack`, or `npx passerjack@<version>`.
+ */
+export function runnable(line, program) {
+  if (program === "passerjack") return line;
+  const at = line.search(RUN_FROM);
+  return at < 0 ? line : line.slice(0, at) + line.slice(at).replace(BARE_COMMAND, () => `${program} `);
+}
+
+/** The template that `line` matches, or null. A line of an npx run matches the template of the same bare command. */
 export function templateOf(line) {
-  return COMPILED.find(({ re }) => re.test(line))?.template ?? null;
+  const match = (text) => COMPILED.find(({ re }) => re.test(text))?.template ?? null;
+  return match(line) ?? match(line.replace(/\bnpx passerjack@\d+\.\d+\.\d+ /g, "passerjack "));
 }
 
 /**

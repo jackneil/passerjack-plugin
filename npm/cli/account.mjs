@@ -44,11 +44,11 @@ function connectDeps(ctx, extra = {}) {
     fetch: ctx.fetch,
     credentialsFile: credentialsPath({ home: ctx.home, platform: ctx.platform }),
     product: "cli",
-    again: "passerjack sign-in",
+    again: `${ctx.program} sign-in`,
     app: "the passerjack tool",
     relayTo: "this tool",
-    signOutCommand: "passerjack sign-out",
-    pasteCommand: "passerjack sign-in --key-file",
+    signOutCommand: `${ctx.program} sign-out`,
+    pasteCommand: `${ctx.program} sign-in --key-file`,
     // The opener from its fixed system place; where that has none (a Linux with no /usr/bin/xdg-open), the
     // person's own program, never one in a folder of the project, with no such folder on its PATH (M64 SEC-01). On
     // Linux its environment is an allowlist, and an XDG folder variable stays only outside the project (CONFIRM-07).
@@ -180,6 +180,9 @@ async function signIn(ctx, rest, flags) {
   if (code !== 0) return 4;
   const check = await signInCheck(ctx);
   ctx.say(check.line);
+  // THE SETUP ENDS WHERE THE AGENT SHOWS (#1200i item 9): the person came for the Agents page, and the last line was a
+  // name and an address in a terminal.
+  if (check.code === 0) ctx.say(`next: open ${ctx.origin}/agents. If your agent does not show there, send it a message or start a new session`);
   return check.code;
 }
 
