@@ -17,8 +17,8 @@
  * search the current folder too.
  *
  * So every program is started by an ABSOLUTE path: on Windows the system
- * programs from `%SystemRoot%\System32`, and anything else from an absolute
- * PATH entry only. On Windows the child also starts in System32, so a search
+ * programs from `%SystemRoot%\System32`, `ps` from the system's folders
+ * (`systemPs`), and anything else from an absolute PATH entry only. On Windows the child also starts in System32, so a search
  * that the child itself makes does not start in the project.
  *
  * DEPENDENCY-FREE, like the rest of `bin/`. Every function takes the
@@ -177,6 +177,17 @@ export function ancestorsOf(table, pid) {
 }
 
 /**
+ * The system's own `ps`, or null. Fixed folders only, never the PATH: `npx`
+ * puts `node_modules/.bin` of the project first on the PATH, and a cloned
+ * repository can hold a `ps` there. The last folder is where NixOS keeps it.
+ *
+ * @param {(file: string) => boolean} [isProgram]
+ */
+export function systemPs(isProgram = defaultIsProgram("linux")) {
+  return ["/bin/ps", "/usr/bin/ps", "/run/current-system/sw/bin/ps"].find(isProgram) ?? null;
+}
+
+/**
  * Every process on the machine, with its parent and its age, or null when
  * the table cannot be read: `ps` is not there (Windows), or it failed or took
  * too long. A caller treats null as "unknown", never as "no process".
@@ -190,7 +201,7 @@ export function ancestorsOf(table, pid) {
 export function processTable({ env = process.env, platform = process.platform } = {}) {
   return new Promise((resolve) => {
     if (platform === "win32") return resolve(null);
-    const ps = findOnPath("ps", { env, platform });
+    const ps = systemPs();
     if (!ps) return resolve(null);
     execFile(
       ps,
@@ -257,7 +268,7 @@ export function parseCommandTable(text) {
 export async function childCommandsOf(parent, { self = process.pid, env = process.env, platform = process.platform } = {}) {
   const kids = await childrenOf(parent, { self, env, platform });
   if (!kids || !kids.length) return kids;
-  const ps = findOnPath("ps", { env, platform });
+  const ps = systemPs();
   if (!ps) return null;
   return new Promise((resolve) => {
     execFile(

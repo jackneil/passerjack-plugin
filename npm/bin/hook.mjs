@@ -121,7 +121,7 @@ import { fileInRoot, makerSessionDecision, notClaudeCode } from "./hook-core.mjs
 import { trace as traceTo, TRACE_SWITCHES } from "./trace.mjs";
 import { originAllowed, readConfig } from "./watch-core.mjs";
 
-const VERSION = "0.8.9";
+const VERSION = "0.8.10";
 
 /** The presence keeper is the watcher's own file, run with `--keep` (0.7.0, #973i). */
 const WATCHER = path.join(path.dirname(fileURLToPath(import.meta.url)), "watch.mjs");

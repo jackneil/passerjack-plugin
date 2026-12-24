@@ -58,7 +58,7 @@ const require = createRequire(import.meta.url);
 const { outsideProject, homeInProject } = require("../setup/targets.cjs");
 
 /** The tool's own version (`npm/package.json` is written from it by `scripts/build-cli.mjs`). */
-export const TOOL_VERSION = "1.0.5";
+export const TOOL_VERSION = "1.0.6";
 
 /** The user agent of every request: the version, never a host name. */
 export const USER_AGENT = `passerjack-cli/${TOOL_VERSION}`;
