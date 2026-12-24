@@ -20,7 +20,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { linkOf, prepareFile, realPathOf } from "./changes.mjs";
-import { harnessFacts, mcpFileOf } from "./catalog.mjs";
+import { CLAUDE_MARKET_THERE, CLAUDE_PLUGIN_THERE, PLUGIN_REPO, harnessFacts, mcpFileOf } from "./catalog.mjs";
 
 /** The bridge in a hook command, in a settings file as written (a JSON string doubles each Windows backslash). */
 const BRIDGE_IN_TEXT = /agent-bridge[\\/]+bridge[\\/]+bridge\.mjs/;
@@ -382,6 +382,13 @@ function ourPart(t, value, expected) {
   return counts;
 }
 
+/**
+ * Whether the bytes at a path of an own target are the TOOL'S: the engine's own answer (`ownFileIsOurs`), or a text
+ * that names the tool's bridge with a doubled backslash, as JSON writes a Windows path (the engine's marker has one).
+ * The rule that Grok Build's plugin writes at the tool's path names the PLUGIN'S bridge, so it is not the tool's.
+ */
+export const isToolFile = (f, bytes) => ownFileIsOurs(f, bytes) || BRIDGE_IN_TEXT.test(bytes.toString("utf8"));
+
 /** The parts of an own target: one per file, written whole and removed whole. */
 function ownParts(harness, t, command) {
   if (command !== "remove") ownStatus(t); // Stops on a file of that name that is not PasserJack's (Cline).
@@ -390,7 +397,7 @@ function ownParts(harness, t, command) {
     path: f.path,
     label: `${harness} hooks`,
     compute(before) {
-      if (command === "remove") return before !== null && ownFileIsOurs(f, before) ? { bytes: null } : null;
+      if (command === "remove") return before !== null && isToolFile(f, before) ? { bytes: null } : null;
       if (before !== null && sha(before) === sha(Buffer.from(f.text))) return null;
       return { bytes: Buffer.from(f.text), mode: t.executable ? 0o700 : 0o600 };
     },
@@ -429,6 +436,33 @@ function tomlPart(harness, t, command) {
       return [`${command === "remove" ? "takes out" : "adds"}: [[hooks]] passerjack-*, 5 tables`, "other lines: 0 changed"];
     },
   };
+}
+
+/**
+ * The update of the Claude Code plugin. THE MARKETPLACE FIRST: `claude plugin update` reads the marketplace's copy on
+ * this computer. A Claude Code before 2.1.97 did not refresh a git marketplace itself and answered "already at the
+ * latest version" from the old copy, and one before 2.1.336 said the same when the refresh failed (its changelog;
+ * anthropics/claude-code #29071i). The refresh changes nothing where the program does it too, and
+ * `/setup/claude-code` runs the same two commands. With no marketplace in the list there is nothing to refresh.
+ * Neither has an undo.
+ */
+export const claudeUpdateParts = (harness, program, { market = true } = {}) => [
+  ...(market ? [{ kind: "program", label: `${harness} marketplace`, program, args: ["plugin", "marketplace", "update", "passerjack"], undoArgs: null }] : []),
+  { kind: "program", label: `${harness} plugin`, program, args: ["plugin", "update", "passerjack@passerjack"], undoArgs: null },
+];
+
+/**
+ * The program parts of `update` and `remove` for a harness whose own PasserJack plugin covers it: the program's own
+ * plugin commands (`pluginCommands` in the catalog). `native` is `nativePlugin`'s answer. `undoAdds` (a remove): the
+ * source of the plugin is PasserJack's own repository (`pluginSource`), so the undo can add it again. With another
+ * source, or none that the tool can read, the remove has NO undo command: the tool never fetches such a plugin.
+ */
+export function nativePluginParts({ harness, facts, program }, native, command, { undoAdds = false } = {}) {
+  const commands = facts.pluginCommands;
+  if (command === "remove") {
+    return [{ kind: "program", label: `${harness} plugin`, program, args: commands.remove(native), undoArgs: undoAdds ? commands.add(native) : null, ...commands.there(native), nothingToUndoWhen: "present" }];
+  }
+  return commands.update(native).map(({ part, args }) => ({ kind: "program", label: `${harness} ${part}`, program, args, undoArgs: null }));
 }
 
 /**
@@ -491,12 +525,12 @@ export function planHarness({ harness, command, ctx, programPath, noMcp = false 
   if (facts.plugin) {
     if (!program) notes.push(`${harness} plugin: needs you: install ${facts.label}, then run the command again`);
     else if (command === "remove") {
-      parts.push({ kind: "program", label: `${harness} plugin`, program, args: ["plugin", "uninstall", "passerjack@passerjack"], undoArgs: ["plugin", "install", "passerjack@passerjack"] });
+      parts.push({ kind: "program", label: `${harness} plugin`, program, args: ["plugin", "uninstall", "passerjack@passerjack"], undoArgs: ["plugin", "install", "passerjack@passerjack"], ...CLAUDE_PLUGIN_THERE, nothingToUndoWhen: "present" });
     } else if (command === "update") {
-      parts.push({ kind: "program", label: `${harness} plugin`, program, args: ["plugin", "update", "passerjack@passerjack"], undoArgs: null });
+      parts.push(...claudeUpdateParts(harness, program));
     } else {
-      parts.push({ kind: "program", label: `${harness} marketplace`, program, args: ["plugin", "marketplace", "add", "jackneil/passerjack-plugin"], undoArgs: ["plugin", "marketplace", "remove", "passerjack"] });
-      parts.push({ kind: "program", label: `${harness} plugin`, program, args: ["plugin", "install", "passerjack@passerjack"], undoArgs: ["plugin", "uninstall", "passerjack@passerjack"] });
+      parts.push({ kind: "program", label: `${harness} marketplace`, program, args: ["plugin", "marketplace", "add", PLUGIN_REPO], undoArgs: ["plugin", "marketplace", "remove", "passerjack"], ...CLAUDE_MARKET_THERE, nothingToUndoWhen: "absent" });
+      parts.push({ kind: "program", label: `${harness} plugin`, program, args: ["plugin", "install", "passerjack@passerjack"], undoArgs: ["plugin", "uninstall", "passerjack@passerjack"], ...CLAUDE_PLUGIN_THERE, nothingToUndoWhen: "absent" });
     }
   }
   if (t) {
@@ -528,7 +562,8 @@ export function planHarness({ harness, command, ctx, programPath, noMcp = false 
  * program part, a file part with bytes to write), so the caller knows that
  * there is something to apply without reading the lines.
  *
- * `passedOver` holds the program parts that the run passes over, each with
+ * `passedOver` holds the parts that the run passes over (a program part, or a
+ * part that an earlier plan of the same `doctor --fix` changes), each with
  * the run's own line (`<label>: already added` or `not added`, read by the
  * caller with the run's own function): the dry run prints that line and no
  * `program change:` for them (1.0.1: `install claude-code` said it would run
@@ -552,11 +587,11 @@ export function dryRunLines(plan, { platform = process.platform, running = () =>
     if (!nothingAt.has(label)) nothingAt.set(label, lines.push(line) - 1);
   };
   for (const part of plan.parts) {
+    if (passedOver.has(part)) {
+      nothing(part.label, passedOver.get(part));
+      continue;
+    }
     if (part.kind === "program") {
-      if (passedOver.has(part)) {
-        nothing(part.label, passedOver.get(part));
-        continue;
-      }
       busy.add(part.label);
       lines.push(`program change: ${part.label}, would run: ${[part.program, ...part.args].join(" ")}`);
       onChange(part);

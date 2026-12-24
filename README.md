@@ -44,6 +44,18 @@ it picks the right one by itself.
 
 It needs Node 18 or newer on your PATH.
 
+### Where the plugin works
+
+The plugin works in Claude Code on your computer. claude.ai is not a supported
+surface. The hooks and the watcher are Node programs in the `bin/` folder of
+the plugin, and they need Node on your computer. claude.ai does not install a
+plugin that has a `bin/` folder. On claude.ai, use the PasserJack connector.
+Settings > Agents on passerjack.com has the steps.
+
+The plugin manifest names two hosts. The hooks and the watcher send their
+requests to `passerjack.com`. `passerjack.download` serves the pages and the
+files that you share, and Claude can open a link to one of them.
+
 If you added the plugin from `jackneil/passerjack` before 2026-11-24, remove
 that marketplace and add this one. The old address is the private PasserJack
 repository, and it is no longer a marketplace:

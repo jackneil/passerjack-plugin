@@ -83,8 +83,6 @@ const REQUEST_TIMEOUT_MS = 15_000;
  */
 const RELAY_TIMEOUT_MS = 60_000;
 
-const USAGE = `${LINE_PREFIX} usage: /passerjack:connect [--paste [file] | --status | --sign-out | --relay <address>]`;
-
 /** A PasserJack key anywhere in a text, bounded on both sides. */
 const KEY_IN_TEXT_RE = /(?<![0-9A-Za-z_])pj_[0-9A-Za-z]{40}(?![0-9A-Za-z])/g;
 
@@ -99,9 +97,9 @@ const MAX_KEY_FILE_BYTES = 64 * 1024;
  * names that the path must hold in this order.
  */
 const OTHER_PLUGIN_FOLDERS = Object.freeze([
-  [".grok", "installed-plugins"],
-  [".codex", "plugins", "cache"],
-  [".gemini", "config", "plugins"],
+  { harness: "grok", run: [".grok", "installed-plugins"] },
+  { harness: "codex", run: [".codex", "plugins", "cache"] },
+  { harness: "antigravity", run: [".gemini", "config", "plugins"] },
 ]);
 
 /** True when `parts` holds the folder names of `run` one after another. */
@@ -113,22 +111,25 @@ function holdsRun(parts, run) {
 }
 
 /**
- * Which program this copy of connect signs in for. The agent bridge installs
+ * Which program runs this copy of connect: `claude-code`, `grok`, `codex`,
+ * `antigravity`, or `bridge` when it is a copy for another program and
+ * nothing says which one. The agent bridge installs
  * its own copy under an `agent-bridge` folder (`BRIDGE_CONNECT` in
  * `src/lib/agent-bridge-setup.ts`) for Codex, Grok, Gemini and the rest, so
- * the consent screen must not say Claude Code there. A copy that a plugin of
- * another program runs says the bridge too (2026-12-21): Grok Build sets
+ * no line, page or consent screen may say Claude Code there. A copy that a
+ * plugin of another program runs is not Claude Code's (2026-12-21): Grok Build sets
  * `GROK_PLUGIN_ROOT` and Codex and Antigravity set `PLUGIN_ROOT` for a
  * plugin's hooks (Claude Code sets neither, only `CLAUDE_PLUGIN_ROOT`), and a
  * model's shell may get neither, so the folder that the copy is in counts too
  * (`OTHER_PLUGIN_FOLDERS`). With no `env` (one argument) only the folder
  * decides. A Grok Build that loads the Claude Code plugin from
- * `~/.claude/plugins` says the bridge only through `GROK_PLUGIN_ROOT`.
+ * `~/.claude/plugins` shows only through `GROK_PLUGIN_ROOT`. A Codex with a
+ * `CODEX_HOME` of its own shows by the Codex manifest in its `PLUGIN_ROOT`.
  *
  * @param {string} fileUrl
  * @param {Record<string, string | undefined>} [env]
  */
-export function connectProduct(fileUrl, env = {}) {
+export function connectHarness(fileUrl, env = {}) {
   let parts = [];
   try {
     parts = decodeURIComponent(new URL(fileUrl).pathname).split(/[\\/]/);
@@ -155,8 +156,44 @@ export function connectProduct(fileUrl, env = {}) {
       return false;
     }
   };
-  if (holds(env.GROK_PLUGIN_ROOT) || holds(env.PLUGIN_ROOT)) return "bridge";
-  return OTHER_PLUGIN_FOLDERS.some((run) => holdsRun(parts, run)) ? "bridge" : "claude-code";
+  if (holds(env.GROK_PLUGIN_ROOT)) return "grok";
+  const byFolder = OTHER_PLUGIN_FOLDERS.find(({ run }) => holdsRun(parts, run))?.harness;
+  if (byFolder) return byFolder;
+  if (holds(env.PLUGIN_ROOT)) return fs.existsSync(path.join(env.PLUGIN_ROOT, ".codex-plugin", "plugin.json")) ? "codex" : "bridge";
+  return "claude-code";
+}
+
+/** The name that this copy registers under (`clientName`): Claude Code's, or the bridge's for each other program. */
+export function connectProduct(fileUrl, env = {}) {
+  return connectHarness(fileUrl, env) === "claude-code" ? "claude-code" : "bridge";
+}
+
+/** What a page and a line call the program that started the sign-in (`connectHarness`). */
+const HARNESS_LABELS = Object.freeze({ grok: "Grok Build", codex: "Codex", antigravity: "Antigravity", bridge: "your agent" });
+
+/**
+ * THE WORDS OF THE PROGRAM THAT STARTED THE SIGN-IN (#1203i). The slash
+ * command `/passerjack:connect` exists in Claude Code only, so in each other
+ * program a line names this file with `node`: the one command that is there
+ * for a plugin of any program and for the bridge's copy, and that takes
+ * `--paste`, `--status` and `--sign-out` too. Until plugin 0.8.9 each
+ * program's tab said "go back to Claude Code".
+ *
+ * @param {string} harness an answer of `connectHarness`
+ * @param {string} file the path of this copy
+ */
+export function connectWords(harness, file) {
+  const claude = harness === "claude-code";
+  const again = claude ? "/passerjack:connect" : `node "${file}"`;
+  return {
+    app: claude ? "Claude Code" : HARNESS_LABELS[harness],
+    again,
+    waiting: claude ? again : "command",
+    relayTo: claude ? "Claude" : HARNESS_LABELS[harness],
+    signOutCommand: `${again} --sign-out`,
+    pasteCommand: `${again} --paste`,
+    usage: `${again} [--paste [file] | --status | --sign-out | --relay <address>]`,
+  };
 }
 
 /** The name the consent screen and Settings > Agents > Connected apps show for this machine. */
@@ -665,7 +702,7 @@ async function signIn(ctx, origin, file) {
   } catch {
     return failed(ctx, `could not reach ${origin}. Check the network and try again`);
   }
-  if (!meta) return failed(ctx, `${origin} did not describe a sign-in that this plugin can use`);
+  if (!meta) return failed(ctx, `${origin} did not describe a sign-in that this program can use`);
 
   // The callback port. The previous sign-in's port first: the server matches a
   // redirect address exactly and derives the client id from it, so the same
@@ -886,7 +923,7 @@ async function relay(ctx, address) {
     return failed(ctx, `no sign-in waits at that address on this computer. Run ${ctx.again}, then give ${ctx.relayTo} the new address`);
   }
   if (status === 200 && text.includes("PasserJack is connected")) {
-    ctx.print(`${LINE_PREFIX} the sign-in reached the waiting ${ctx.again}`);
+    ctx.print(`${LINE_PREFIX} the sign-in reached the waiting ${ctx.waiting}`);
     return 0;
   }
   if (status === 410) return failed(ctx, `that sign-in is already finished. Run ${ctx.again} again for a new one`);
@@ -921,9 +958,23 @@ function noteEnvKey(ctx) {
   }
 }
 
-/** The text that `--paste` reads: the clipboard, or the file the person named. `{ text }` or `{ failed }`. */
-async function pastedText(ctx, from) {
-  if (!from) {
+/**
+ * The words of each place that a key comes from (#1203i): the clipboard
+ * (`--paste`), a file (`--paste <file>`, and the tool's `--key-file`) and
+ * standard input (the tool's `--key-stdin`).
+ */
+const KEY_SOURCES = {
+  clipboard: { holdsNone: "the clipboard does", place: "the clipboard", again: "Copy", saved: () => "The key is saved: copy some other text now, so that the key is not on the clipboard" },
+  file: { holdsNone: "the file does", place: "the file", again: "Copy", saved: (from) => `The key is saved: delete ${from} now` },
+  stdin: { holdsNone: "standard input does", place: "standard input", again: "Send", saved: () => "The key is saved. If a file holds the key too, delete that file now" },
+};
+
+/** The text that `--paste` reads: the clipboard, standard input, or the file the person named. `{ text }` or `{ failed }`. */
+async function pastedText(ctx, source, from) {
+  if (source === "stdin") {
+    return ctx.keyStdin.trim() ? { text: ctx.keyStdin } : { failed: `standard input was empty. Send the key to ${ctx.pasteCommand}, and try again` };
+  }
+  if (source === "clipboard") {
     const text = await ctx.readClipboard(ctx.platform);
     return text === null
       ? { failed: `could not read the clipboard. Copy the key in PasserJack, then run ${ctx.pasteCommand} again. Or put the key in a file and run ${ctx.pasteCommand} <file>` }
@@ -939,18 +990,20 @@ async function pastedText(ctx, from) {
   }
 }
 
-/** `--paste [file]`: an API key from the clipboard or a file, checked, then saved. */
+/** `--paste [file]`: an API key from the clipboard, a file or standard input, checked, then saved. */
 async function paste(ctx, origin, file, from) {
-  const read = await pastedText(ctx, from);
+  const source = from ? "file" : ctx.keyStdin !== null ? "stdin" : "clipboard";
+  const words = KEY_SOURCES[source];
+  const read = await pastedText(ctx, source, from);
   if (read.failed) return failed(ctx, read.failed);
   const found = keyIn(read.text);
   if (found.several) {
-    return failed(ctx, `the ${from ? "file" : "clipboard"} holds more than one PasserJack API key. Copy only the one key, and try again`);
+    return failed(ctx, `${words.place} holds more than one PasserJack API key. ${words.again} only the one key, and try again`);
   }
   if (!found.key) {
     return failed(
       ctx,
-      `the ${from ? "file does" : "clipboard does"} not hold a PasserJack API key (pj_ and 40 letters and digits). Make one in Settings > Agents, press Copy the key, and try again`,
+      `${words.holdsNone} not hold a PasserJack API key (pj_ and 40 letters and digits). Make one in Settings > Agents, press Copy the key, and try again`,
     );
   }
   const key = found.key;
@@ -971,13 +1024,7 @@ async function paste(ctx, origin, file, from) {
     return failed(ctx, `could not save the key to ${file}`);
   }
   await endPrevious(ctx, before, cred);
-  ctx.print(
-    connectedLine(
-      who,
-      origin,
-      `. ${from ? `The key is saved: delete ${from} now` : "The key is saved: copy some other text now, so that the key is not on the clipboard"}`,
-    ),
-  );
+  ctx.print(connectedLine(who, origin, `. ${words.saved(from)}`));
   noteEnvKey(ctx);
   return 0;
 }
@@ -1129,11 +1176,15 @@ export function parseArgs(argv) {
  * @param {{ env?: Record<string, string | undefined>, platform?: string, hostname?: string,
  *   print?: (line: string) => void, openBrowser?: (url: string) => unknown,
  *   readClipboard?: (platform: string) => Promise<string | null>, fetch?: typeof fetch, timeoutMs?: number,
- *   credentialsFile?: string, refusedRetryMs?: number }} [deps]
+ *   credentialsFile?: string, refusedRetryMs?: number, product?: string, app?: string, again?: string, waiting?: string,
+ *   relayTo?: string, signOutCommand?: string, pasteCommand?: string, usage?: string, keyFile?: string, keyStdin?: string,
+ *   port?: number, afterOpen?: ((opened: { port: number, remote: boolean }) => unknown) | null }} [deps]
  */
 export async function run(argv, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
+  // The words of the program that runs this copy (#1203i): the slash command exists in Claude Code only.
+  const words = connectWords(connectHarness(import.meta.url, env), fileURLToPath(import.meta.url));
   const ctx = {
     env,
     platform,
@@ -1144,24 +1195,28 @@ export async function run(argv, deps = {}) {
     fetch: deps.fetch ?? fetch,
     timeoutMs: deps.timeoutMs ?? SIGN_IN_TIMEOUT_MS,
     refusedRetryMs: deps.refusedRetryMs,
-    // The passerjack tool's own seams (CLI design D8, 8.3). The defaults are this command's words.
+    // The passerjack tool's own seams (CLI design D8, 8.3). The defaults are the words of the program that runs this copy.
     product: deps.product ?? connectProduct(import.meta.url, env),
-    again: deps.again ?? "/passerjack:connect",
-    app: deps.app ?? "Claude Code",
-    relayTo: deps.relayTo ?? "Claude",
-    signOutCommand: deps.signOutCommand ?? "/passerjack:connect --sign-out",
-    pasteCommand: deps.pasteCommand ?? "/passerjack:connect --paste",
+    again: deps.again ?? words.again,
+    waiting: deps.waiting ?? deps.again ?? words.waiting,
+    app: deps.app ?? words.app,
+    relayTo: deps.relayTo ?? words.relayTo,
+    signOutCommand: deps.signOutCommand ?? words.signOutCommand,
+    pasteCommand: deps.pasteCommand ?? words.pasteCommand,
+    usage: deps.usage ?? words.usage,
+    // The text of the tool's --key-stdin, read before this call; null for the clipboard.
+    keyStdin: deps.keyStdin ?? null,
     port: deps.port ?? 0,
     afterOpen: deps.afterOpen ?? null,
   };
   const parsed = parseArgs(argv);
   if (!parsed) {
-    ctx.print(USAGE);
+    ctx.print(`${LINE_PREFIX} usage: ${ctx.usage}`);
     return 2;
   }
   if (parsed.mode === "key-in-argument") {
     ctx.print(
-      `${LINE_PREFIX} connect failed: a key was typed after the command, so it is now in this conversation. Revoke that key in Settings > Agents, make a new one, and save it with /passerjack:connect --paste`,
+      `${LINE_PREFIX} connect failed: a key was typed after the command, so it is now in this conversation. Revoke that key in Settings > Agents, make a new one, and save it with ${ctx.pasteCommand}`,
     );
     return 2;
   }
@@ -1182,7 +1237,7 @@ export async function run(argv, deps = {}) {
   const file = deps.credentialsFile ?? credentialsPath();
   if (parsed.mode === "--status") return status(ctx, origin, file);
   if (parsed.mode === "--sign-out") return signOut(ctx, origin, file);
-  if (parsed.mode === "--paste") return paste(ctx, origin, file, parsed.from);
+  if (parsed.mode === "--paste") return paste(ctx, origin, file, deps.keyFile ?? parsed.from);
   return signIn(ctx, origin, file);
 }
 

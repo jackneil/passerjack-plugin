@@ -1,6 +1,6 @@
 {
   "name": "passerjack",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Set up PasserJack on this computer: the Claude Code plugin, the hooks and MCP entries of agent harnesses, and one sign-in. Doctor, fix, backup and undo.",
   "keywords": [
     "passerjack",

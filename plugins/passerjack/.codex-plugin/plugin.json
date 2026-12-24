@@ -1,6 +1,6 @@
 {
   "name": "passerjack",
-  "version": "0.8.8",
+  "version": "0.8.9",
   "description": "Connect Codex to PasserJack: the PasserJack tools, and the hooks that show this session on the Agents page, so you can send it a message and answer its permission prompts from your phone.",
   "author": {
     "name": "Jack Neil"

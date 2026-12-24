@@ -1,0 +1,145 @@
+/*
+ * THE AGENTS SCREEN. One layout primitive: a list of rows with hairlines, as in the settings of a system. The font is
+ * the font of the system, on purpose: this is a utility of the computer that it runs on. Each color is a token of the
+ * two blocks below, and tests/unit/agents-screen-page.test.ts computes their contrast (7:1 for text, 3:1 for a dot).
+ */
+:root {
+  color-scheme: light dark;
+  --ground: #ffffff;
+  --tint: #f4f4f4;
+  --ink: #111111;
+  --soft: #4a4a4a;
+  --line: #dcdcdc;
+  --edge: #8a8a8a;
+  --ok: #1a7f37;
+  --ready: #56708a;
+  --you: #b35c00;
+  --bad: #c9212e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0d0d0d;
+    --tint: #1b1b1b;
+    --ink: #ffffff;
+    --soft: #bdbdbd;
+    --line: #2e2e2e;
+    --edge: #757575;
+    --ok: #3fb950;
+    --ready: #8da9c4;
+    --you: #f0a030;
+    --bad: #ff6b61;
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+.page { max-width: 46rem; margin: 0 auto; padding: 28px 24px 64px; }
+h1, h2, h3, h4, p, ul, ol { margin: 0; padding: 0; font: inherit; }
+ul, ol { list-style: none; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+[tabindex="-1"]:focus-visible { outline-offset: 4px; }
+
+.title { display: flex; align-items: center; gap: 4px; }
+.title h1 { font-size: 20px; font-weight: 600; line-height: 1.3; }
+/* The artwork has an empty border of a fifth of its width, which the margin takes back. */
+.mark { flex: none; width: 28px; height: 28px; margin-left: -6px; background: var(--ink); -webkit-mask: url(mark.svg) center / contain no-repeat; mask: url(mark.svg) center / contain no-repeat; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 6px; color: var(--soft); }
+h2 { margin: 30px 0 6px; font-size: 13px; font-weight: 600; color: var(--soft); }
+.message { margin: 28px 0 0; font-size: 17px; color: var(--ink); }
+.note { max-width: 38rem; margin-top: 8px; color: var(--soft); }
+.foot { margin-top: 20px; font-size: 13px; color: var(--soft); }
+
+/* The row. */
+.rows { border-top: 1px solid var(--line); }
+.row { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px 20px; }
+.name { font-weight: 600; overflow-wrap: anywhere; }
+.state, .part { display: grid; grid-template-columns: 9px minmax(0, 1fr); gap: 0 8px; overflow-wrap: anywhere; color: var(--soft); }
+.state .word { color: var(--ink); }
+.dot { width: 9px; height: 9px; margin-top: 6.5px; border-radius: 50%; border: 1.5px solid var(--soft); }
+.dot[data-dot="ok"] { border-color: var(--ok); background: var(--ok); }
+.dot[data-dot="ready"] { border-color: var(--ready); background: var(--ready); }
+.dot[data-dot="you"] { border-color: var(--you); background: var(--you); }
+.dot[data-dot="bad"] { border-color: var(--bad); background: var(--bad); }
+.acts { display: flex; flex-wrap: wrap; gap: 8px; }
+
+button {
+  min-height: 32px;
+  padding: 4px 13px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button:hover { background: var(--tint); }
+button.main { border-color: var(--ink); background: var(--ink); color: var(--ground); font-weight: 500; }
+button.main:not(:disabled):hover { border-color: var(--soft); background: var(--soft); }
+button:disabled, button[aria-disabled="true"] { border-color: var(--line); background: transparent; color: var(--soft); font-weight: 400; cursor: not-allowed; }
+button.more::after { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 1px 3px 8px; border: solid var(--soft); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+button.more[aria-expanded="true"]::after { margin-bottom: 0; transform: rotate(225deg); }
+
+/* What the person does: a short list in order. */
+/* Everything under the state line of a row starts where its words start: a dot of 9 px and 8 px of room. */
+.steps { margin-top: 10px; padding-left: 17px; }
+.steps p { font-weight: 500; }
+.row > .cmd { padding-left: 17px; }
+.steps ul { padding-left: 0; list-style: none; }
+.steps li { margin-top: 3px; overflow-wrap: anywhere; }
+.steps li + li { margin-top: 6px; }
+.checks { margin-top: 10px; padding-left: 17px; }
+
+/* A part of a row that opens. It is in the page when it is closed (and inert), so that the row can grow. */
+.fold { display: grid; grid-template-rows: 0fr; visibility: hidden; opacity: 0; transition: grid-template-rows 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0ms 150ms; }
+.fold[data-open="true"] { grid-template-rows: 1fr; visibility: visible; opacity: 1; transition-delay: 0ms; }
+/*
+ * AN OPEN PART CUTS NOTHING. The part cuts its content only while it opens (150 ms) or is closed. WebKit keeps the
+ * height of the opening for an item with no least height, so a window that got narrower cut the confirm button off.
+ */
+.fold[data-open="true"] > .in { animation: fold-settle 1ms 150ms forwards; }
+@keyframes fold-settle { to { min-height: auto; overflow: visible; } }
+/* The room at each side keeps a focus ring inside the part that the fold cuts. */
+.in { min-height: 0; margin: 0 -5px; padding: 0 5px 0 22px; overflow: hidden; }
+.in > * { margin-top: 10px; }
+.in > :last-child { margin-bottom: 5px; }
+.in .steps { padding-left: 0; }
+.work h4 { width: fit-content; font-weight: 600; }
+.work .head { align-items: center; }
+/* The next lines of an entry that wraps are indented: each line at the edge is one entry. */
+.lines li { padding: 2px 0 2px 2ch; text-indent: -2ch; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; white-space: pre-wrap; }
+.say { color: var(--soft); }
+.say + .say, .work h4 + .say { margin-top: 4px; }
+.warn { color: var(--ink); font-weight: 500; }
+
+/* A line to run in a terminal. */
+.cmd { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+code { padding: 5px 9px; border-radius: 6px; background: var(--tint); color: var(--ink); font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.note code { padding: 2px 5px; white-space: nowrap; }
+
+/* The number that a person types in a terminal: large, with digits of one width, so that it reads at a glance. */
+.number { margin: 10px 0 4px; font: 600 34px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.06em; font-variant-numeric: tabular-nums; color: var(--ink); }
+
+.only-read { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@media (max-width: 540px) {
+  .page { padding: 20px 16px 48px; }
+  .row > .head { grid-template-columns: minmax(0, 1fr); }
+  .row > .head > .acts { padding-left: 0; }
+  .row:has(> .head .dot) > .head > .acts { padding-left: 17px; }
+}
+@media (pointer: coarse) {
+  button { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+  .fold[data-open="true"] > .in { animation: none; min-height: auto; overflow: visible; }
+}

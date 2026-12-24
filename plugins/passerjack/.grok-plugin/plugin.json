@@ -1,6 +1,6 @@
 {
   "name": "passerjack",
-  "version": "0.8.8",
+  "version": "0.8.9",
   "description": "Connect Grok Build to PasserJack: the PasserJack MCP server, and the hooks that let the Agents page see this session, its finished turns and its permission prompts, and give the session the messages that you send it there.",
   "author": {
     "name": "Jack Neil"

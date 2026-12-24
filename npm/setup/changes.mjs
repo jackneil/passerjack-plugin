@@ -209,6 +209,16 @@ export function readChange(base, id) {
 const refused = (lines) => ({ code: 3, lines });
 
 /**
+ * Whether a program part's command can FETCH a plugin: a `plugin` command that is not a removal. The decision reads
+ * the argument list only, never the harness of the record: a record is a file, and its harness is a word in it.
+ */
+export const fetchesPlugin = (args) =>
+  Array.isArray(args) && (args.includes("plugin") || args.includes("plugins")) && !((args[0] === "plugin" || args[0] === "plugins") && (args[1] === "uninstall" || args[1] === "remove" || (args[1] === "marketplace" && args[2] === "remove")));
+
+/** The refusal of a plugin command whose source nothing proved. */
+export const pluginUnprovedLine = (label) => `${label}: refused, the tool cannot prove the source of the plugin now. needs you: run passerjack doctor`;
+
+/**
  * Apply ONE change of one harness: its parts in the order given (a program
  * part runs its program; a file part keeps the order of 5.2). Answers `{ code, lines, id,
  * record }`.
@@ -256,6 +266,9 @@ export async function applyChange({ base, harness, command, version, parts, undo
     if (made) {
       // A part that did not finish keeps the whole record in `writing`: only its undo by id can settle it.
       record.state = record.parts.some((p) => p.state === "writing") ? "writing" : state;
+      // When the change ENDED. A program part can wait minutes for a sign-in in a browser, and the Agents screen asks
+      // if a session started after the change (`lastChangeAt`): the start of the change would answer yes too early.
+      record.finishedAt = (deps.now?.() ?? new Date()).toISOString();
       saveRecord(dir, record, platform);
     }
     return { code, lines: [...lines, ...extra], id: made ? id : null, record: made ? record : null, outcomes };
@@ -266,6 +279,26 @@ export async function applyChange({ base, harness, command, version, parts, undo
   let n = 0;
   for (const [index, part] of parts.entries()) {
     if (part.kind === "program") {
+      // THE SOURCE OF A PLUGIN IS PROVED AT THE MOMENT ITS COMMAND RUNS (the review of 2026-12-23). A check before
+      // the first part of a plan cannot see a marketplace that changes while an earlier part runs (a marketplace
+      // upgrade, a sign-in that waits three minutes), and an undo reads the entry two times. So `deps.pluginGuard`
+      // answers a refusal line or null for THIS part, now. No guard is a refusal: every door to this function
+      // (the tool's apply, its undo, the screen's job) gets the guard from `changeDeps`, and a door without it
+      // must not run a plugin command.
+      if (fetchesPlugin(part.args)) {
+        // ONLY AN EXPLICIT null LETS THE COMMAND RUN: no guard, a guard that throws, and an answer of any other kind refuse.
+        let line = pluginUnprovedLine(part.label);
+        try {
+          if (deps.pluginGuard) {
+            const answer = await deps.pluginGuard(part);
+            if (answer === null) line = null;
+            else if (typeof answer === "string" && answer) line = answer;
+          }
+        } catch {
+          // A guard that throws proved nothing: the refusal stands.
+        }
+        if (line) return stopped(3, [line]);
+      }
       ensureRecord();
       const entry = {
         kind: "program",
@@ -463,6 +496,7 @@ async function applyFile({ base, dir, n, part, deps, platform, ensureRecord, rec
           kind: "file",
           n,
           label: part.label,
+          ...(typeof part.follows === "string" ? { follows: part.follows } : {}),
           path: real,
           via,
           existed: before !== null,
@@ -701,7 +735,7 @@ function writeInOrder({ real, before, bytes, mode, platform, deps, entry }) {
  * add` and answered `undo: done` (M64 SEC-02). A part with no `has` (Gemini
  * CLI, Grok) always runs its inverse command.
  */
-async function nothingToUndo(record, part, deps) {
+export async function nothingToUndo(record, part, deps) {
   if ((!part.has && !part.hasRead) || !deps.programHas) return false;
   const when = part.nothingToUndoWhen ?? (record.command === "remove" ? "present" : "absent");
   const there = await deps.programHas(part);
@@ -711,11 +745,34 @@ async function nothingToUndo(record, part, deps) {
 }
 
 /**
+ * THE NEXT STEP AFTER A REFUSED UNDO, for this record (#1203i). `remove` takes
+ * a harness. The bridge's own record (harness `bridge`) is not one, and
+ * `passerjack remove bridge` is a usage error: `update` writes the bridge
+ * files again while the bridge folder is there, and `uninstall` is the one
+ * command that takes the bridge out. With no bridge folder, only the record
+ * is left. `unfinished` is a record that no undo can settle, so the step also
+ * names the delete of the record (M64 FINAL-01: `changes remove` kept it, and
+ * doctor named it on every run).
+ */
+function nextStep(record, base, { unfinished = false } = {}) {
+  const drop = `passerjack changes remove ${record.id} (it deletes this record)`;
+  if (record.harness === "bridge") {
+    if (!fs.existsSync(path.join(base, "agent-bridge"))) return `next: ${drop}`;
+    const update = "next: passerjack update (it writes the bridge files again)";
+    return unfinished ? `${update}, then ${drop}` : `${update}. To remove the bridge and all of PasserJack, run passerjack uninstall`;
+  }
+  const remove = `next: passerjack remove ${record.harness} (it takes out only the PasserJack entries and keeps the new changes)`;
+  return unfinished ? `${remove}, then ${drop}` : remove;
+}
+
+/**
  * UNDO ONE RECORD (5.3). With no id, the newest record that is applied and
  * is not itself an undo.
  * `deps.programHas(part)` answers whether a program part's entry is still
  * there (by the program's own list); `deps.refuseUndo(record)` answers a
- * refusal line or null (the bridge record while hooks name the bridge).
+ * refusal line or null (the bridge record while hooks name the bridge; a
+ * plugin whose source is not proved, `refusePluginUndo` in `cli/setup.mjs`).
+ * It can be async, and the dry run asks it too.
  * `dryRun` checks and says what would happen, and writes nothing.
  *
  * @param {{ base: string, id?: string | null, version: string, dryRun?: boolean, deps?: Record<string, any> }} options
@@ -744,15 +801,13 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
   if (record.state === "unreadable") return { code: 1, nothing: true, lines: [...lines, "undo: refused, the record cannot be read"] };
   if (record.state === "undone") return { code: 0, nothing: true, lines: [...lines, "undo: nothing to do, the change is already undone"] };
   if (record.state === "imported-stale") {
-    return refused([...lines, "undo: refused, the file changed after the change (sha256 is not the one that the change wrote)", `next: passerjack remove ${record.harness} (it takes out only the PasserJack entries and keeps the new changes)`]);
+    return refused([...lines, "undo: refused, the file changed after the change (sha256 is not the one that the change wrote)", nextStep(record, base)]);
   }
-  const refusal = deps.refuseUndo?.(record);
+  const refusal = await deps.refuseUndo?.(record);
   if (refusal) return refused([...lines, refusal]);
-  const removeNext = `next: passerjack remove ${record.harness} (it takes out only the PasserJack entries and keeps the new changes)`;
-  // A part that did not finish and that the undo refuses: no undo can settle its record, so the next step also
-  // names the delete of the record (M64 FINAL-01: `changes remove` kept it, and doctor named it on every run).
-  const unfinishedNext = `${removeNext}, then passerjack changes remove ${record.id} (it deletes this record)`;
-  const changedAfter = (next = removeNext) => refused([...lines, "undo: refused, the file changed after the change (sha256 is not the one that the change wrote)", next]);
+  // A part that did not finish and that the undo refuses: no undo can settle its record.
+  const unfinishedNext = nextStep(record, base, { unfinished: true });
+  const changedAfter = (next = nextStep(record, base)) => refused([...lines, "undo: refused, the file changed after the change (sha256 is not the one that the change wrote)", next]);
   // A part that did not finish (`writing`): the file shows whether the change landed. The new bytes are
   // there: undo it like an applied part. The old bytes are there: it never landed, nothing to undo. Else refuse.
   const settle = [];
@@ -776,8 +831,12 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
   const settled = new Map(settle);
   const stateOf = (p) => settled.get(p) ?? p.state;
   const files = record.parts.filter((p) => p.kind === "file" && stateOf(p) === "applied");
+  // A file that only serves a program part with no undo command is not put back: it is not checked and not touched.
+  const noInverse = record.parts.filter((p) => p.kind === "program" && stateOf(p) === "applied" && !Array.isArray(p.undoArgs));
+  const heldBack = (f) => typeof f.follows === "string" && noInverse.some((p) => p.label === f.follows);
   // Check every part first: one that refuses refuses the whole undo, and nothing changes.
   for (const part of files) {
+    if (heldBack(part)) continue;
     const now = readMaybe(part.path);
     const matches = part.after === null ? now === null : now !== null && sha(now) === part.after.sha;
     lines.push(`file: ${part.path}${dryRun ? `, ${matches ? "unchanged since the change" : "changed after the change"}` : ""}`);
@@ -821,6 +880,12 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
     programTodo.push(part);
     if (dryRun) lines.push(`program change: ${part.label}, would run: ${[part.program, ...part.undoArgs].join(" ")}`);
   }
+  // A FILE THAT ONLY SERVES A PROGRAM PART (`follows`: the rule that Grok Build's plugin left) is not put back when
+  // that part has no undo command. The undo of a remove whose plugin has no proved source adds no plugin, and the
+  // rule alone would start a watch from a plugin folder that is gone at each new session (the review of 2026-12-23).
+  const held = files.filter((f) => typeof f.follows === "string" && skipped.some((p) => p.label === f.follows && !Array.isArray(p.undoArgs)));
+  for (const part of held) lines.push(`${part.label}: not put back, ${part.follows} has no undo command`);
+  const restore = files.filter((f) => !held.includes(f));
   if (dryRun) return { code: 0, lines };
   /**
    * The last line of an undo that went through. A part that it did not run (no inverse command, or the program
@@ -831,8 +896,8 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
     skipped.length
       ? { code: 1, line: `undo: partly done, program parts not run: ${skipped.length} (the lines above say why)` }
       : { code: 0, line: "undo: done" };
-  if (!files.length && !programTodo.length) {
-    for (const p of programs) p.state = "undone";
+  if (!restore.length && !programTodo.length) {
+    for (const p of [...programs, ...held]) p.state = "undone";
     // A change that never landed (every part settled as failed) is not an undone change.
     const landed = record.parts.some((p) => p.state === "undone" || p.state === "applied");
     record.state = landed ? "undone" : "failed";
@@ -857,7 +922,7 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
       undoesPart: record.parts.indexOf(part),
       from: part,
     })),
-    ...files.map((part) => ({
+    ...restore.map((part) => ({
       kind: "file",
       label: part.label,
       path: part.path,
@@ -910,7 +975,7 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
     }
   }
   // A skipped part is done only when the undo itself went through.
-  if (out.code === 0) for (const part of skipped) part.state = "undone";
+  if (out.code === 0) for (const part of [...skipped, ...held]) part.state = "undone";
   const left = record.parts.filter((p) => p.state === "applied").length;
   record.state = left ? "partly-undone" : "undone";
   if (out.id) record.undoneBy = out.id;
@@ -920,7 +985,7 @@ export async function undoChange({ base, id, version, dryRun = false, deps = {} 
     return { code: out.code || 1, lines: [...lines, ...out.lines.filter((l) => !l.startsWith("change: ")), `undo: partly done, ${left} parts left. Run passerjack undo ${record.id} again`] };
   }
   // The restored bytes are the before bytes, exactly.
-  for (const part of files) {
+  for (const part of restore) {
     const now = readMaybe(part.path);
     const ok = part.existed ? now !== null && sha(now) === part.before.sha : now === null;
     if (!ok) return { code: 1, lines: [...lines, `file: ${part.path}`, "undo: partly done, the file is not the copy from before the change"] };
@@ -1220,6 +1285,7 @@ function readMaybeQuiet(file) {
  */
 export async function removeChanges({ base, ids = [], before = null, all = false, dryRun = false, deps = {} }) {
   const lines = [];
+  let forgot = false;
   let removed = 0;
   let kept = 0;
   const records = listChanges(base);
@@ -1246,7 +1312,12 @@ export async function removeChanges({ base, ids = [], before = null, all = false
       kept += 1;
       continue;
     }
-    if (!dryRun) fs.rmSync(record.folder, { recursive: true, force: true });
+    if (!dryRun) {
+      // The time goes on record BEFORE the record goes (`forgottenAt`): the files of the change stay changed.
+      if (!forgot) writeJsonAtomic(forgottenFile(base), { at: new Date(deps.now?.() ?? Date.now()).toISOString() }, { platform: deps.platform });
+      forgot = true;
+      fs.rmSync(record.folder, { recursive: true, force: true });
+    }
     removed += 1;
     lines.push(`${dryRun ? "would delete" : "deletes"}: ${record.id}`);
   }
@@ -1254,6 +1325,39 @@ export async function removeChanges({ base, ids = [], before = null, all = false
   for (const id of unknown) lines.push(`changes: no record ${id}`);
   lines.push(`changes: ${removed} ${dryRun ? "would be deleted" : "deleted"}`);
   return { code: unknown.length || kept ? 1 : 0, lines, unknown };
+}
+
+/** The file that says when a record was last deleted. It is in the records folder (0600), so it goes when `uninstall --remove-changes` removes that folder; its name is no record id, so no reader of records takes it for one. */
+const forgottenFile = (base) => path.join(changesDir(base), "forgotten.json");
+/**
+ * WHEN A RECORD WAS LAST DELETED (`removeChanges`), in ms, or 0 for never. A deleted record does not undo its change,
+ * so the Agents screen counts the deletion as a change of every program: without it, a session from before a change
+ * whose record went read as newer than every change that is left (the final outside review). A text that does not
+ * read counts from the last write of the file: the file is written only at a deletion, and a time of "now" at each
+ * look would keep every light from green until somebody mended the file. A file that the system does not give
+ * answers `Infinity`: the caller counts that as now.
+ *
+ * @param {string} base
+ */
+export function forgottenAt(base) {
+  const file = forgottenFile(base);
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    return error?.code === "ENOENT" ? 0 : Infinity;
+  }
+  try {
+    const at = Date.parse(JSON.parse(text)?.at);
+    if (Number.isFinite(at)) return at;
+  } catch {
+    // The time of the last write stands in.
+  }
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return Infinity;
+  }
 }
 
 /** Count, size and oldest of the records: what `doctor` says. */

@@ -65,8 +65,8 @@ file. In the steps below, `<plugin folder>` is its absolute path.
      ```
 
    - Tell the user the `[passerjack]` lines when the command ends. A line
-     that says to run `/passerjack:connect` names the Claude Code command.
-     In Codex, use this skill again.
+     that says to run `node "<path>/bin/connect.mjs"` names the command of
+     this step. Run it again, or tell the user to run it in a terminal.
 
 3. Tell the user the two steps that only the user can do:
    - Run `codex mcp login passerjack` in a terminal, and press Connect in the

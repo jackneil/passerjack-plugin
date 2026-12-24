@@ -48,7 +48,8 @@ function connectDeps(ctx, extra = {}) {
     app: "the passerjack tool",
     relayTo: "this tool",
     signOutCommand: `${ctx.program} sign-out`,
-    pasteCommand: `${ctx.program} sign-in --key-file`,
+    pasteCommand: `${ctx.program} sign-in --key-stdin`,
+    usage: ctx.usageOf("sign-in"),
     // The opener from its fixed system place; where that has none (a Linux with no /usr/bin/xdg-open), the
     // person's own program, never one in a folder of the project, with no such folder on its PATH (M64 SEC-01). On
     // Linux its environment is an allowlist, and an XDG folder variable stays only outside the project (CONFIRM-07).
@@ -64,8 +65,8 @@ function connectDeps(ctx, extra = {}) {
   };
 }
 
-/** A connect.mjs line, in the tool's words. */
-const relabel = (word) => (line) => String(line).replace(/^\[passerjack\] /, `${word}: `);
+/** A connect.mjs line, in the tool's words. A usage line is the tool's own (`usage` above), so it gets no word in front. */
+const relabel = (word) => (line) => String(line).replace(/^\[passerjack\] (usage: )?/, (_, usage) => usage ?? `${word}: `);
 
 /**
  * Who the saved sign-in is, by one `GET /api/me` (renewed first when it is
@@ -141,8 +142,9 @@ function readStdin(ctx) {
 }
 
 async function signIn(ctx, rest, flags) {
-  if (rest.length || (flags["key-file"] && flags["key-stdin"])) {
-    ctx.say(`usage: passerjack sign-in [--relay <address>] [--port <n>] [--key-file <path>] [--key-stdin]`);
+  // An empty --key-file names no file (a variable that is not set), and never means the clipboard.
+  if (rest.length || (flags["key-file"] && (flags["key-stdin"] || !flags["key-file"][0].trim()))) {
+    ctx.say(`usage: ${ctx.usageOf("sign-in")}`);
     return 2;
   }
   if (!ctx.origin) {
@@ -154,17 +156,17 @@ async function signIn(ctx, rest, flags) {
   let code;
   if (flags.relay) {
     code = await connect(["--relay", flags.relay[0]], connectDeps(ctx, { print: say }));
-    return code === 0 ? 0 : 4;
+    return code === 0 || code === 2 ? code : 4;
   }
   if (flags["key-file"]) {
-    code = await connect(["--paste", flags["key-file"][0]], connectDeps(ctx, { print: say }));
+    code = await connect(["--paste"], connectDeps(ctx, { print: say, keyFile: flags["key-file"][0] }));
   } else if (flags["key-stdin"]) {
-    const text = await readStdin(ctx);
-    code = await connect(["--paste"], connectDeps(ctx, { print: say, readClipboard: async () => (text.trim() ? text : null) }));
+    const keyStdin = await readStdin(ctx);
+    code = await connect(["--paste"], connectDeps(ctx, { print: say, keyStdin }));
   } else {
     const port = flags.port ? Number(flags.port[0]) : 0;
     if (flags.port && !(Number.isInteger(port) && port >= 1024 && port <= 65535)) {
-      ctx.say(`usage: passerjack sign-in [--relay <address>] [--port <n>] [--key-file <path>] [--key-stdin]`);
+      ctx.say(`usage: ${ctx.usageOf("sign-in")}`);
       return 2;
     }
     const afterOpen = async ({ port: open, remote }) => {

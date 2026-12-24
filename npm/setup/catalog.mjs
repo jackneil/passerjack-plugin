@@ -18,6 +18,20 @@
  * pinned by `tests/unit/passerjack-cli-dry-run.test.ts`), except Cursor,
  * whose page block carries a key placeholder: the tool writes its address
  * only, and Cursor asks for the sign-in (NOT VERIFIED on a live Cursor).
+ *
+ * THE PROGRAM'S OWN PASSERJACK PLUGIN (`pluginCommands`, Codex, Grok Build and
+ * Antigravity): the argument lists that `update` and `remove` run while that
+ * plugin covers the harness (`nativePlugin` in `native.mjs`), and the read
+ * that says whether it is there (`entryThere`; plain data, kept in the change
+ * record). `install` never runs one: `npx passerjack install` leads, and it
+ * adds the tool's own hooks (the owner's decision of 2026-12-21). `add` is
+ * the undo of a remove. Read from each program's `--help` on 2026-12-23
+ * (codex-cli 0.179.0, grok 1.0.50, agy 1.6.3) and walked in throwaway homes on
+ * 2026-12-21.
+ *
+ * `signInStep` is how a person signs in to PasserJack's MCP server in that
+ * program; `mcpSignIn` in `native.mjs` reads whether they did, where a program
+ * says it.
  */
 
 import path from "node:path";
@@ -43,8 +57,37 @@ export const HARNESS_ORDER = [
   "vibe",
 ];
 
+/** The one install line of the Antigravity plugin. agy has no `plugin update`: the same line replaces the copy. */
+/**
+ * PASSERJACK'S PUBLIC PLUGIN REPOSITORY on GitHub, the ONE source of each plugin that the tool fetches. Each address
+ * and each test of a source is made from this name (`OUR_SOURCE` in `native.mjs`, the marketplace of Claude Code).
+ */
+export const PLUGIN_REPO = "jackneil/passerjack-plugin";
+export const ANTIGRAVITY_PLUGIN = ["plugin", "install", `https://github.com/${PLUGIN_REPO}/tree/main/antigravity/passerjack`];
+/**
+ * The install of Grok Build's plugin, by the FULL ADDRESS of the repository and the plugin's folder in it. Never by
+ * the bare name `passerjack`: Grok takes a name from any marketplace that it knows. `--trust` skips Grok's own
+ * confirmation, which a command with no terminal cannot answer; the address in the same command is what makes that
+ * safe (walked on Grok Build 1.0.50 in a throwaway home, 2026-12-23: the record's kind is `Git` with this address).
+ */
+export const GROK_PLUGIN_ADD = ["plugin", "install", `https://github.com/${PLUGIN_REPO}.git#plugins/passerjack`, "--trust"];
+
+/** The read of a program's own JSON list: an entry whose `field` is `value`. */
+const inList = (args, field, value, otherwise = null) => ({ has: args, hasRead: { kind: "json", field, value, ...(otherwise ? { otherwise } : {}) } });
+
+/**
+ * Claude Code's own lists of its plugins and its marketplaces. `claude plugin
+ * uninstall` answers 1 when the plugin is not there, so `remove` reads the
+ * list first.
+ */
+export const CLAUDE_PLUGIN_THERE = inList(["plugin", "list", "--json"], "id", "passerjack@passerjack");
+export const CLAUDE_MARKET_THERE = inList(["plugin", "marketplace", "list", "--json"], "name", "passerjack");
+
 /** The OAuth entry of opencode and Kilo Code: a remote server, enabled, with no key. */
 const remoteEntry = (mcpUrl) => ({ type: "remote", url: mcpUrl, enabled: true });
+
+/** Grok Build's table of the user's PasserJack server. */
+const grokMcpTable = (home) => ({ kind: "toml", file: path.join(home, ".grok", "config.toml"), table: "mcp_servers.passerjack" });
 
 /**
  * The facts of one harness for `origin`. `home` is the home folder;
@@ -72,6 +115,7 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         plugin: true,
         hooks: null,
         needsYou: ["in Claude Code, press Connect for the MCP sign-in and for the plugin's sign-in, then type /reload-plugins"],
+        signInStep: "run claude mcp login passerjack, then press Connect in the browser",
       };
     case "codex": {
       // NOT CODEX_HOME: the engine's Codex target is `~/.codex/hooks.json` (`makeTargets`), as in the served
@@ -89,10 +133,24 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         mcpTable: { kind: "toml", file: path.join(dir, "config.toml"), table: "mcp_servers.passerjack" },
         hooks: "codex",
         nativePlugin: true,
+        pluginCommands: {
+          // Codex updates a plugin in two steps: the marketplace's copy, then the plugin from it (0.179.0 has no
+          // `codex plugin update`). `add` puts the new version in the cache and deletes the folder of the old one.
+          update: ({ id, market }) => [
+            { part: "marketplace", args: ["plugin", "marketplace", "upgrade", market] },
+            { part: "plugin", args: ["plugin", "add", id] },
+          ],
+          remove: ({ id }) => ["plugin", "remove", id],
+          add: ({ id }) => ["plugin", "add", id],
+          there: ({ id }) => ({ has: null, hasRead: { kind: "codex-plugin", home, id } }),
+          // Codex ends the trust of a plugin's hooks at each update of the plugin (openai/codex #69308i).
+          steps: ["open Codex, type /hooks and trust the PasserJack hooks again"],
+        },
         needsYou: ["open Codex, type /hooks and trust the PasserJack hooks (again after each change to a hook)"],
         // `codex mcp add` writes the entry, then opens the MCP sign-in in a browser and waits for it (Codex 0.179.0,
         // read on 2026-12-21): the shell says so before it runs the command, because the command can wait minutes.
         mcpSignIn: "Codex opens a browser tab for the MCP sign-in now. Sign in there. If you do not, run codex mcp login passerjack later",
+        signInStep: "run codex mcp login passerjack, then press Connect in the browser",
       };
     }
     case "gemini":
@@ -115,6 +173,7 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         hooks: "gemini",
         writesWhileRunning: { program: "Gemini CLI", names: ["gemini"] },
         needsYou: ["in Gemini CLI, trust the PasserJack hook when it says that the hook is not trusted"],
+        signInStep: "in Gemini CLI, type /mcp auth passerjack",
       };
     case "cursor":
       return {
@@ -125,6 +184,7 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         hooks: "cursor",
         writesWhileRunning: { program: "Cursor", names: ["cursor"] },
         needsYou: ["start Cursor again, then sign in to passerjack in its MCP settings"],
+        signInStep: "sign in to passerjack in the MCP settings of Cursor",
       };
     case "copilot": {
       const dir = harnessHome("COPILOT_HOME", p(".copilot"));
@@ -152,19 +212,35 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         },
         hooks: "opencode",
         needsYou: ["press Connect when opencode asks for the PasserJack sign-in"],
+        signInStep: "press Connect when opencode asks for the PasserJack sign-in",
       };
     case "grok":
       return {
         label: "Grok Build",
         program: "grok",
         folders: [p(".grok")],
-        mcp: { kind: "program", add: ["mcp", "add", "--transport", "http", "passerjack", mcpUrl], remove: ["mcp", "remove", "passerjack"], has: null },
+        // `grok mcp remove` answers 1 when the entry is not there (Grok's guide 07-mcp-servers.md, and `run_remove` in
+        // its `mcp_cmd.rs`), so a remove reads Grok's own list first; a Grok whose list has no `--json` leaves the file.
+        mcp: {
+          kind: "program",
+          add: ["mcp", "add", "--transport", "http", "passerjack", mcpUrl],
+          remove: ["mcp", "remove", "passerjack"],
+          ...inList(["mcp", "list", "--json"], "name", "passerjack", grokMcpTable(home)),
+        },
         // `grok mcp add` writes this table (read in a new home on 2026-12-21); with the plugin on, only it says whether
-        // the tool's entry is there beside the plugin's server, and `grok mcp remove` answers 1 when it is not.
-        mcpTable: { kind: "toml", file: p(".grok", "config.toml"), table: "mcp_servers.passerjack" },
+        // the tool's entry is there beside the plugin's server.
+        mcpTable: grokMcpTable(home),
         hooks: "grok",
         nativePlugin: true,
+        pluginCommands: {
+          update: () => [{ part: "plugin", args: ["plugin", "update", "passerjack"] }],
+          // NEVER `--confirm`: Grok then removes each plugin of a repository that holds more than this one.
+          remove: () => ["plugin", "uninstall", "passerjack"],
+          add: () => GROK_PLUGIN_ADD,
+          there: () => inList(["plugin", "list", "--json"], "name", "passerjack"),
+        },
         needsYou: ["run grok login, then sign in to passerjack from /mcps in Grok Build"],
+        signInStep: "run grok login, then sign in to passerjack from /mcps in Grok Build",
       };
     case "kilo":
       return {
@@ -182,6 +258,7 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         hooks: "kilo",
         writesWhileRunning: { program: "Kilo Code", names: ["kilo"] },
         needsYou: ["press Connect when Kilo Code asks for the PasserJack sign-in"],
+        signInStep: "press Connect when Kilo Code asks for the PasserJack sign-in",
       };
     case "antigravity":
       // agy has no `mcp get`: `has` is its list, and `hasRead` reads the row of `passerjack` in it (`entryThere`).
@@ -199,7 +276,15 @@ export function harnessFacts(harness, { home, origin, harnessHome }) {
         },
         hooks: "antigravity",
         nativePlugin: true,
+        pluginCommands: {
+          update: () => [{ part: "plugin", args: ANTIGRAVITY_PLUGIN }],
+          remove: () => ["plugin", "uninstall", "passerjack"],
+          add: () => ANTIGRAVITY_PLUGIN,
+          there: () => inList(["plugin", "list", "--json"], "name", "passerjack"),
+        },
         needsYou: ["in agy open /mcp (or /plugin), expand passerjack and choose Sign in"],
+        // agy has no read of a server's sign-in (`agy mcp list` says enabled or disabled only).
+        signInStep: "in agy open /mcp (or /plugin), expand passerjack and choose Sign in",
       };
     default:
       if (!HARNESS_ORDER.includes(harness)) return null;
